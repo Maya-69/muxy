@@ -1,0 +1,554 @@
+openapi: 3.1.0
+info:
+  title: Muxy Peer API
+  version: 0.1.0
+  description: >
+    Shared HTTP/JSON contract implemented by Muxy Desktop (Rust/axum) and
+    Muxy Android (Kotlin/Ktor Foreground Service) over LAN and Tailscale.
+servers:
+  - url: http://{host}:{port}/api/v1
+    variables:
+      host:
+        default: 127.0.0.1
+      port:
+        default: "47820"
+
+paths:
+  /health:
+    get:
+      summary: Unauthenticated liveness & minimal peer info
+      operationId: getHealth
+      responses:
+        "200":
+          description: Node is reachable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /pair/challenge:
+    post:
+      summary: Start a 6-digit PIN / QR pairing handshake
+      operationId: startPairing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PairChallengeRequest"
+      responses:
+        "200":
+          description: Pairing confirmed; returns scoped bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairChallengeResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /device:
+    get:
+      summary: Authenticated device metadata, capabilities, and shared folder summary
+      operationId: getDevice
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Device info
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceInfo"
+
+  /heartbeat:
+    post:
+      summary: Lightweight online/offline presence ping between paired peers
+      operationId: postHeartbeat
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HeartbeatPayload"
+      responses:
+        "200":
+          description: Heartbeat acknowledged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HeartbeatPayload"
+
+  /folders:
+    get:
+      summary: List shared folders configured on this device
+      operationId: listFolders
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Shared folders
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SharedFolder"
+
+  /catalog:
+    get:
+      summary: Fetch full or delta media catalog for offline caching
+      operationId: getCatalog
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: since
+          in: query
+          description: Unix timestamp in milliseconds for incremental sync
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Media items added/updated since cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogDelta"
+
+  /stream/{itemId}:
+    get:
+      summary: Lossless HTTP Range (206 Partial Content) Direct Play stream
+      operationId: streamMediaItem
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Range
+          in: header
+          schema:
+            type: string
+            example: bytes=0-1048575
+      responses:
+        "200":
+          description: Full media byte stream
+        "206":
+          description: Requested byte range
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /transfer/manifest/{itemId}:
+    get:
+      summary: Retrieve BLAKE3 chunk manifest for resumable parallel download
+      operationId: getTransferManifest
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: chunkSize
+          in: query
+          schema:
+            type: integer
+            default: 4194304
+      responses:
+        "200":
+          description: Chunk list with offsets and BLAKE3 hashes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferManifest"
+
+  /progress/sync:
+    post:
+      summary: Bidirectional Last-Write-Wins (LWW) watch progress sync
+      operationId: syncProgress
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "#/components/schemas/WatchProgress"
+      responses:
+        "200":
+          description: Merged authoritative watch progress records
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WatchProgress"
+
+  /share:
+    post:
+      summary: Create a temporary single-item share link (Tailscale Funnel or zrok)
+      operationId: createShareLink
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateShareRequest"
+      responses:
+        "201":
+          description: Active share link metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLink"
+
+  /share/{shareId}:
+    delete:
+      summary: Immediately revoke an active temporary share link
+      operationId: revokeShareLink
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: shareId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Share link revoked
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-device token issued during 6-digit PIN / QR pairing
+
+  responses:
+    ErrorResponse:
+      description: Structured Muxy error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - DEVICE_OFFLINE
+            - AUTH_EXPIRED
+            - TAILSCALE_NOT_RUNNING
+            - STORAGE_FULL
+            - CHECKSUM_MISMATCH
+            - PERMISSION_DENIED
+            - CODEC_UNSUPPORTED
+            - TUNNEL_FAILED
+            - ITEM_NOT_FOUND
+            - PAIR_CODE_INVALID
+        message:
+          type: string
+        hint:
+          type: string
+
+    HealthResponse:
+      type: object
+      required: [app, version, protocolVersion, deviceId, deviceName, platform]
+      properties:
+        app:
+          type: string
+          const: muxy
+        version:
+          type: string
+        protocolVersion:
+          type: integer
+          const: 1
+        deviceId:
+          type: string
+        deviceName:
+          type: string
+        platform:
+          type: string
+          enum: [windows, linux, android]
+
+    PairChallengeRequest:
+      type: object
+      required: [pin, peerDeviceId, peerDeviceName, peerPlatform]
+      properties:
+        pin:
+          type: string
+          pattern: "^[0-9]{6}$"
+        peerDeviceId:
+          type: string
+        peerDeviceName:
+          type: string
+        peerPlatform:
+          type: string
+          enum: [windows, linux, android]
+
+    PairChallengeResponse:
+      type: object
+      required: [device, token]
+      properties:
+        device:
+          $ref: "#/components/schemas/DeviceInfo"
+        token:
+          type: string
+
+    DeviceInfo:
+      type: object
+      required: [id, name, platform, online, lastSeenMs, addresses]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        platform:
+          type: string
+          enum: [windows, linux, android]
+        online:
+          type: boolean
+        lastSeenMs:
+          type: integer
+          format: int64
+        addresses:
+          type: array
+          items:
+            type: string
+        canHost:
+          type: boolean
+          default: true
+        version:
+          type: string
+
+    HeartbeatPayload:
+      type: object
+      required: [deviceId, sentAtMs, catalogUpdatedAtMs]
+      properties:
+        deviceId:
+          type: string
+        sentAtMs:
+          type: integer
+          format: int64
+        catalogUpdatedAtMs:
+          type: integer
+          format: int64
+
+    FolderCategory:
+      type: string
+      enum: [movies, series, anime, personal]
+
+    SharedFolder:
+      type: object
+      required: [id, label, path, category, itemCount]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        path:
+          type: string
+        category:
+          $ref: "#/components/schemas/FolderCategory"
+        itemCount:
+          type: integer
+
+    MediaItem:
+      type: object
+      required: [id, canonicalKey, folderId, relativePath, title, category, sizeBytes, mtimeMs, fastHash, updatedAtMs]
+      properties:
+        id:
+          type: string
+        canonicalKey:
+          type: string
+          description: "e.g. tmdb:693134, anilist:154587:e1, or hash:<fastHash>"
+        folderId:
+          type: string
+        relativePath:
+          type: string
+        title:
+          type: string
+        category:
+          $ref: "#/components/schemas/FolderCategory"
+        year:
+          type: integer
+        season:
+          type: integer
+        episode:
+          type: integer
+        tmdbId:
+          type: integer
+        anilistId:
+          type: integer
+        rating:
+          type: number
+        overview:
+          type: string
+        genres:
+          type: array
+          items:
+            type: string
+        durationMs:
+          type: integer
+          format: int64
+        width:
+          type: integer
+        height:
+          type: integer
+        videoCodec:
+          type: string
+        audioCodec:
+          type: string
+        container:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        mtimeMs:
+          type: integer
+          format: int64
+        fastHash:
+          type: string
+        posterUrl:
+          type: string
+        backdropUrl:
+          type: string
+        thumbnailUrl:
+          type: string
+        updatedAtMs:
+          type: integer
+          format: int64
+
+    CatalogDelta:
+      type: object
+      required: [cursorMs, items, deletedIds]
+      properties:
+        cursorMs:
+          type: integer
+          format: int64
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaItem"
+        deletedIds:
+          type: array
+          items:
+            type: string
+
+    TransferChunk:
+      type: object
+      required: [index, offset, length]
+      properties:
+        index:
+          type: integer
+        offset:
+          type: integer
+          format: int64
+        length:
+          type: integer
+          format: int64
+        blake3:
+          type: string
+
+    TransferManifest:
+      type: object
+      required: [itemId, fileName, totalBytes, chunkSize, fastHash, chunks]
+      properties:
+        itemId:
+          type: string
+        fileName:
+          type: string
+        totalBytes:
+          type: integer
+          format: int64
+        chunkSize:
+          type: integer
+        fastHash:
+          type: string
+        fullBlake3:
+          type: string
+        chunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/TransferChunk"
+
+    WatchProgress:
+      type: object
+      required: [canonicalKey, positionMs, durationMs, watched, updatedAtMs, updatedByDeviceId]
+      properties:
+        canonicalKey:
+          type: string
+        positionMs:
+          type: integer
+          format: int64
+        durationMs:
+          type: integer
+          format: int64
+        watched:
+          type: boolean
+        updatedAtMs:
+          type: integer
+          format: int64
+        updatedByDeviceId:
+          type: string
+
+    CreateShareRequest:
+      type: object
+      required: [itemId, provider, expiresInSeconds, allowDownload]
+      properties:
+        itemId:
+          type: string
+        provider:
+          type: string
+          enum: [tailscale_funnel, zrok]
+          default: tailscale_funnel
+        expiresInSeconds:
+          type: integer
+          enum: [7200, 86400, 604800]
+          default: 86400
+        allowDownload:
+          type: boolean
+          default: false
+        pin:
+          type: string
+          description: Optional viewer PIN (hashed server-side)
+        maxViews:
+          type: integer
+          minimum: 1
+
+    ShareLink:
+      type: object
+      required: [id, itemId, provider, url, expiresAtMs, allowDownload, pinProtected, revoked]
+      properties:
+        id:
+          type: string
+        itemId:
+          type: string
+        provider:
+          type: string
+          enum: [tailscale_funnel, zrok]
+        url:
+          type: string
+        expiresAtMs:
+          type: integer
+          format: int64
+        allowDownload:
+          type: boolean
+        pinProtected:
+          type: boolean
+        revoked:
+          type: boolean
