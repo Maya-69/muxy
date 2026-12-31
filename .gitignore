@@ -1,0 +1,53 @@
+# Environment & secrets (NEVER commit real API keys or signing keys)
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*.jks
+*.keystore
+keystore.properties
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node / Frontend
+node_modules/
+desktop/dist/
+desktop/.vite/
+*.tsbuildinfo
+
+# Rust / Tauri
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/bin/
+Cargo.lock.bak
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/*.iml
+android/.cxx/
+android/.kotlin/
+
+# Runtime / Local data / Transfers
+data/
+cache/
+logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.part
+*.muxy-part
