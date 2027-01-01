@@ -2,26 +2,184 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* Default: Midnight Gold (Reference Image 1) */
+  --mx-bg-rgb: 17 22 28;
+  --mx-sidebar-rgb: 14 19 24;
+  --mx-surface-rgb: 24 31 39;
+  --mx-card-rgb: 32 41 51;
+  --mx-text-rgb: 241 245 249;
+  --mx-muted-rgb: 143 156 171;
+  --mx-accent-rgb: 245 196 81;
+  --mx-accent-ink-rgb: 17 22 28;
+  --mx-online-rgb: 74 222 128;
+  --mx-offline-rgb: 107 114 128;
+  --mx-glow-a: 245 158 11;
+  --mx-glow-b: 56 189 248;
+  --mx-ambient-opacity: 0.62;
+  --mx-radius: 18px;
+  --mx-radius-lg: 24px;
+  --mx-radius-sm: 12px;
+  --mx-dur: 280ms;
+  --mx-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --mx-hover-scale: 1.035;
+}
+
 @layer base {
   html,
   body,
   #root {
     min-height: 100%;
-    background-color: #0f1215;
-    color: #e6edf3;
+    background-color: rgb(var(--mx-bg-rgb));
+    color: rgb(var(--mx-text-rgb));
+    transition:
+      background-color var(--mx-dur) var(--mx-ease),
+      color var(--mx-dur) var(--mx-ease);
   }
 }
 
-.muxy-offline-poster {
-  filter: grayscale(100%) blur(6px) brightness(0.62);
+/* Custom slim dark scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
 }
 
-.muxy-hero-fade {
-  background: linear-gradient(
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--mx-text-rgb) / 0.14);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--mx-text-rgb) / 0.28);
+}
+
+.muxy-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.muxy-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.muxy-sidebar-bg {
+  background-color: rgb(var(--mx-sidebar-rgb) / 0.94);
+  border-right: 1px solid rgb(var(--mx-text-rgb) / 0.06);
+  transition: background-color var(--mx-dur) var(--mx-ease);
+}
+
+.muxy-card-surface {
+  background-color: rgb(var(--mx-card-rgb));
+  border-radius: var(--mx-radius);
+  transition:
+    transform var(--mx-dur) var(--mx-ease),
+    border-color var(--mx-dur) var(--mx-ease),
+    box-shadow var(--mx-dur) var(--mx-ease),
+    background-color var(--mx-dur) var(--mx-ease);
+}
+
+.muxy-poster-hover:hover {
+  transform: translateY(-4px) scale(var(--mx-hover-scale));
+  box-shadow: 0 20px 44px -18px rgb(0 0 0 / 0.72);
+}
+
+.muxy-offline-poster {
+  filter: grayscale(100%) blur(6px) brightness(0.58);
+}
+
+.muxy-hero-vignette {
+  background:
+    linear-gradient(
       90deg,
-      rgba(15, 18, 21, 0.94) 0%,
-      rgba(15, 18, 21, 0.62) 45%,
-      rgba(15, 18, 21, 0.12) 100%
+      rgb(var(--mx-bg-rgb) / 0.92) 0%,
+      rgb(var(--mx-bg-rgb) / 0.56) 44%,
+      rgb(var(--mx-bg-rgb) / 0.14) 100%
     ),
-    linear-gradient(180deg, rgba(15, 18, 21, 0.05) 45%, #0f1215 100%);
+    linear-gradient(
+      180deg,
+      rgb(var(--mx-bg-rgb) / 0.22) 0%,
+      transparent 38%,
+      rgb(var(--mx-bg-rgb) / 0.88) 100%
+    );
+}
+
+.muxy-player-ambient-backdrop {
+  position: absolute;
+  inset: -48px;
+  filter: blur(78px) saturate(1.85) brightness(0.95);
+  opacity: var(--mx-ambient-opacity);
+  transform: scale(1.08);
+  transition:
+    opacity 450ms var(--mx-ease),
+    background 900ms ease;
+  pointer-events: none;
+}
+
+.muxy-range-clean {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.muxy-range-clean::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+}
+
+.muxy-range-clean::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: rgb(var(--mx-accent-rgb));
+  border: 2px solid rgb(var(--mx-bg-rgb));
+  margin-top: -4.5px;
+  box-shadow: 0 0 12px rgb(var(--mx-accent-rgb) / 0.55);
+  transition: transform 150ms var(--mx-ease);
+}
+
+.muxy-range-clean:hover::-webkit-slider-thumb {
+  transform: scale(1.22);
+}
+
+@keyframes muxyFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.muxy-enter {
+  animation: muxyFadeSlideUp var(--mx-dur) var(--mx-ease) both;
+}
+
+@keyframes muxySoftPulse {
+  0%,
+  100% {
+    opacity: calc(var(--mx-ambient-opacity) * 0.85);
+  }
+  50% {
+    opacity: var(--mx-ambient-opacity);
+  }
+}
+
+.muxy-ambient-breathe {
+  animation: muxySoftPulse 6s ease-in-out infinite;
+}
+
+/* Reduced motion mode */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
 }

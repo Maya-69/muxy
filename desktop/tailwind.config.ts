@@ -5,16 +5,30 @@ export default {
   theme: {
     extend: {
       colors: {
-        obsidian: "#0F1215",
-        slateSurface: "#1B2228",
-        slateCard: "#232B32",
-        ice: "#E6EDF3",
-        mutedMeta: "#8D98A5",
-        online: "#4ADE80",
-        offline: "#6B7280",
+        obsidian: "rgb(var(--mx-bg-rgb) / <alpha-value>)",
+        slateSurface: "rgb(var(--mx-surface-rgb) / <alpha-value>)",
+        slateCard: "rgb(var(--mx-card-rgb) / <alpha-value>)",
+        ice: "rgb(var(--mx-text-rgb) / <alpha-value>)",
+        mutedMeta: "rgb(var(--mx-muted-rgb) / <alpha-value>)",
+        accent: "rgb(var(--mx-accent-rgb) / <alpha-value>)",
+        accentInk: "rgb(var(--mx-accent-ink-rgb) / <alpha-value>)",
+        online: "rgb(var(--mx-online-rgb) / <alpha-value>)",
+        offline: "rgb(var(--mx-offline-rgb) / <alpha-value>)",
       },
       fontFamily: {
-        sans: ["Inter", "system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"],
+        sans: [
+          "Inter",
+          "system-ui",
+          "-apple-system",
+          "Segoe UI",
+          "Roboto",
+          "sans-serif",
+        ],
+      },
+      borderRadius: {
+        mx: "var(--mx-radius)",
+        mxLg: "var(--mx-radius-lg)",
+        mxSm: "var(--mx-radius-sm)",
       },
     },
   },
