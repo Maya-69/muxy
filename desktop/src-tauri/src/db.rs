@@ -1,0 +1,621 @@
+use crate::models::{
+    now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity, MediaItem,
+    Platform, SharedFolder, StoredPeer, DEFAULT_PORT,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                category TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS items (
+                id TEXT PRIMARY KEY,
+                owner_device_id TEXT NOT NULL,
+                canonical_key TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                mtime_ms INTEGER NOT NULL,
+                fast_hash TEXT NOT NULL,
+                container TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_items_owner ON items(owner_device_id, deleted);
+            CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at_ms);
+
+            CREATE TABLE IF NOT EXISTS peers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                addresses_json TEXT NOT NULL,
+                auth_token TEXT NOT NULL,
+                online INTEGER NOT NULL DEFAULT 0,
+                last_seen_ms INTEGER NOT NULL,
+                catalog_cursor_ms INTEGER NOT NULL DEFAULT 0,
+                version TEXT NOT NULL DEFAULT '0.1.0-alpha.1',
+                can_host INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS pair_sessions (
+                pin TEXT PRIMARY KEY,
+                expires_at_ms INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.ensure_identity()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let tmp = std::env::temp_dir().join(format!("muxy_db_{}.sqlite", Uuid::new_v4()));
+        drop(conn);
+        Self::open(&tmp)
+    }
+
+    fn ensure_identity(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='device_id'", [], |r| r.get(0))
+            .optional()?;
+        if existing.is_none() {
+            let id = format!("mx-{}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('device_id', ?1)",
+                params![id],
+            )?;
+        }
+
+        let name_exists: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='device_name'", [], |r| r.get(0))
+            .optional()?;
+        if name_exists.is_none() {
+            let host = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "Muxy Desktop".to_string());
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('device_name', ?1)",
+                params![host],
+            )?;
+        }
+
+        let dl_exists: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='download_dir'", [], |r| r.get(0))
+            .optional()?;
+        if dl_exists.is_none() {
+            let dl = default_download_dir();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('download_dir', ?1)",
+                params![dl],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_identity(&self, port: u16) -> LocalIdentity {
+        let conn = self.conn.lock().unwrap();
+        let get = |k: &str, fallback: &str| -> String {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", params![k], |r| r.get(0))
+                .unwrap_or_else(|_| fallback.to_string())
+        };
+        LocalIdentity {
+            device_id: get("device_id", "mx-unknown"),
+            device_name: get("device_name", "Muxy Desktop"),
+            download_dir: get("download_dir", &default_download_dir()),
+            port,
+        }
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_folder(&self, label: &str, path: &str, category: FolderCategory) -> rusqlite::Result<SharedFolder> {
+        let conn = self.conn.lock().unwrap();
+        let normalized = path.trim().to_string();
+        let display_label = if label.trim().is_empty() {
+            Path::new(&normalized)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Shared Folder")
+                .to_string()
+        } else {
+            label.trim().to_string()
+        };
+        let id = format!("fld-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        conn.execute(
+            "INSERT INTO folders (id, label, path, category, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET label=excluded.label, category=excluded.category",
+            params![id, display_label, normalized, category.as_str(), now_ms()],
+        )?;
+        let (stored_id, stored_label, stored_cat): (String, String, String) = conn.query_row(
+            "SELECT id, label, category FROM folders WHERE path=?1",
+            params![normalized],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(SharedFolder {
+            id: stored_id,
+            label: stored_label,
+            path: normalized,
+            category: FolderCategory::from_str_lossy(&stored_cat),
+            item_count: 0,
+        })
+    }
+
+    pub fn remove_folder(&self, folder_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let ts = now_ms();
+        conn.execute(
+            "UPDATE items SET deleted=1, updated_at_ms=?1 WHERE folder_id=?2",
+            params![ts, folder_id],
+        )?;
+        conn.execute("DELETE FROM folders WHERE id=?1", params![folder_id])?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self) -> rusqlite::Result<Vec<SharedFolder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.label, f.path, f.category,
+                    (SELECT COUNT(*) FROM items i WHERE i.folder_id=f.id AND i.deleted=0)
+             FROM folders f ORDER BY f.created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let cat: String = r.get(3)?;
+            Ok(SharedFolder {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                path: r.get(2)?,
+                category: FolderCategory::from_str_lossy(&cat),
+                item_count: r.get::<_, i64>(4)? as usize,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn existing_folder_index(&self, folder_id: &str) -> rusqlite::Result<HashMap<String, (i64, i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT relative_path, size_bytes, mtime_ms, fast_hash FROM items WHERE folder_id=?1 AND deleted=0",
+        )?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map(params![folder_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        })?;
+        for row in rows {
+            let (rel, size, mtime, hash) = row?;
+            map.insert(rel, (size, mtime, hash));
+        }
+        Ok(map)
+    }
+
+    pub fn apply_scan_changes(&self, owner_device_id: &str, upserts: &[MediaItem], removed_ids: &[String]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for item in upserts {
+            tx.execute(
+                "INSERT INTO items (
+                    id, owner_device_id, canonical_key, folder_id, relative_path, title,
+                    category, size_bytes, mtime_ms, fast_hash, container, updated_at_ms, deleted
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
+                ON CONFLICT(id) DO UPDATE SET
+                    canonical_key=excluded.canonical_key,
+                    title=excluded.title,
+                    category=excluded.category,
+                    size_bytes=excluded.size_bytes,
+                    mtime_ms=excluded.mtime_ms,
+                    fast_hash=excluded.fast_hash,
+                    container=excluded.container,
+                    updated_at_ms=excluded.updated_at_ms,
+                    deleted=0",
+                params![
+                    item.id,
+                    owner_device_id,
+                    item.canonical_key,
+                    item.folder_id,
+                    item.relative_path,
+                    item.title,
+                    item.category.as_str(),
+                    item.size_bytes,
+                    item.mtime_ms,
+                    item.fast_hash,
+                    item.container,
+                    item.updated_at_ms,
+                ],
+            )?;
+        }
+        let ts = now_ms();
+        for id in removed_ids {
+            tx.execute(
+                "UPDATE items SET deleted=1, updated_at_ms=?1 WHERE id=?2 AND owner_device_id=?3",
+                params![ts, id, owner_device_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn local_catalog_delta(&self, owner_device_id: &str, since_ms: i64) -> rusqlite::Result<CatalogDelta> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, canonical_key, folder_id, relative_path, title, category,
+                    size_bytes, mtime_ms, fast_hash, container, updated_at_ms, deleted
+             FROM items WHERE owner_device_id=?1 AND updated_at_ms>?2 ORDER BY updated_at_ms ASC",
+        )?;
+        let mut items = Vec::new();
+        let mut deleted_ids = Vec::new();
+        let mut max_ts = since_ms;
+
+        let rows = stmt.query_map(params![owner_device_id, since_ms], |r| {
+            let cat: String = r.get(5)?;
+            let updated_at_ms: i64 = r.get(10)?;
+            let deleted: i64 = r.get(11)?;
+            Ok((
+                MediaItem {
+                    id: r.get(0)?,
+                    canonical_key: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    title: r.get(4)?,
+                    category: FolderCategory::from_str_lossy(&cat),
+                    size_bytes: r.get(6)?,
+                    mtime_ms: r.get(7)?,
+                    fast_hash: r.get(8)?,
+                    container: r.get(9)?,
+                    updated_at_ms,
+                },
+                deleted != 0,
+            ))
+        })?;
+        for row in rows {
+            let (item, deleted) = row?;
+            if item.updated_at_ms > max_ts {
+                max_ts = item.updated_at_ms;
+            }
+            if deleted {
+                deleted_ids.push(item.id);
+            } else {
+                items.push(item);
+            }
+        }
+        Ok(CatalogDelta {
+            cursor_ms: max_ts,
+            items,
+            deleted_ids,
+        })
+    }
+
+    pub fn merged_catalog(&self, local_id: &LocalIdentity) -> rusqlite::Result<Vec<CatalogEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
+                    i.owner_device_id,
+                    p.name, p.platform, p.online, p.last_seen_ms
+             FROM items i
+             LEFT JOIN peers p ON p.id = i.owner_device_id
+             WHERE i.deleted = 0
+             ORDER BY i.title COLLATE NOCASE ASC",
+        )?;
+        let now = now_ms();
+        let rows = stmt.query_map([], |r| {
+            let cat: String = r.get(5)?;
+            let owner_id: String = r.get(11)?;
+            let is_local = owner_id == local_id.device_id;
+            let p_name: Option<String> = r.get(12)?;
+            let p_plat: Option<String> = r.get(13)?;
+            let p_online: Option<i64> = r.get(14)?;
+            let p_seen: Option<i64> = r.get(15)?;
+
+            Ok(CatalogEntry {
+                item: MediaItem {
+                    id: r.get(0)?,
+                    canonical_key: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    title: r.get(4)?,
+                    category: FolderCategory::from_str_lossy(&cat),
+                    size_bytes: r.get(6)?,
+                    mtime_ms: r.get(7)?,
+                    fast_hash: r.get(8)?,
+                    container: r.get(9)?,
+                    updated_at_ms: r.get(10)?,
+                },
+                device_id: owner_id,
+                device_name: if is_local {
+                    local_id.device_name.clone()
+                } else {
+                    p_name.unwrap_or_else(|| "Unknown Device".into())
+                },
+                device_platform: if is_local {
+                    Platform::current()
+                } else {
+                    Platform::from_str_lossy(p_plat.as_deref().unwrap_or("linux"))
+                },
+                online: if is_local {
+                    true
+                } else {
+                    p_online.unwrap_or(0) != 0
+                },
+                last_seen_ms: if is_local {
+                    now
+                } else {
+                    p_seen.unwrap_or(0)
+                },
+                is_local,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn local_item_count(&self, owner_device_id: &str) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE owner_device_id=?1 AND deleted=0",
+            params![owner_device_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize
+    }
+
+    pub fn local_catalog_updated_at(&self, owner_device_id: &str) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(MAX(updated_at_ms), 0) FROM items WHERE owner_device_id=?1",
+            params![owner_device_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn create_pair_pin(&self, pin: &str, expires_at_ms: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pair_sessions WHERE expires_at_ms < ?1 OR used = 1",
+            params![now_ms()],
+        )?;
+        conn.execute(
+            "INSERT INTO pair_sessions (pin, expires_at_ms, used) VALUES (?1, ?2, 0)",
+            params![pin, expires_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn consume_pair_pin(&self, pin: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE pair_sessions SET used=1 WHERE pin=?1 AND used=0 AND expires_at_ms>=?2",
+            params![pin.trim(), now_ms()],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn upsert_peer(&self, info: &DeviceInfo, auth_token: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let addrs = serde_json::to_string(&info.addresses).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO peers (id, name, platform, addresses_json, auth_token, online, last_seen_ms, version, can_host)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                platform=excluded.platform,
+                addresses_json=excluded.addresses_json,
+                auth_token=excluded.auth_token,
+                online=excluded.online,
+                last_seen_ms=excluded.last_seen_ms,
+                version=excluded.version,
+                can_host=excluded.can_host",
+            params![
+                info.id,
+                info.name,
+                info.platform.as_str(),
+                addrs,
+                auth_token,
+                if info.online { 1 } else { 0 },
+                info.last_seen_ms,
+                info.version,
+                if info.can_host { 1 } else { 0 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_peers(&self) -> rusqlite::Result<Vec<StoredPeer>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, platform, addresses_json, auth_token, online, last_seen_ms,
+                    catalog_cursor_ms, version, can_host
+             FROM peers ORDER BY online DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let plat: String = r.get(2)?;
+            let addrs_json: String = r.get(3)?;
+            let addresses: Vec<String> = serde_json::from_str(&addrs_json).unwrap_or_default();
+            Ok(StoredPeer {
+                info: DeviceInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    platform: Platform::from_str_lossy(&plat),
+                    addresses,
+                    online: r.get::<_, i64>(5)? != 0,
+                    last_seen_ms: r.get(6)?,
+                    version: r.get(8)?,
+                    can_host: r.get::<_, i64>(9)? != 0,
+                },
+                auth_token: r.get(4)?,
+                catalog_cursor_ms: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn find_peer_by_token(&self, token: &str) -> rusqlite::Result<Option<DeviceInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, name, platform, addresses_json, online, last_seen_ms, version, can_host
+                 FROM peers WHERE auth_token=?1",
+                params![token],
+                |r| {
+                    let plat: String = r.get(2)?;
+                    let addrs_json: String = r.get(3)?;
+                    Ok(DeviceInfo {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        platform: Platform::from_str_lossy(&plat),
+                        addresses: serde_json::from_str(&addrs_json).unwrap_or_default(),
+                        online: r.get::<_, i64>(4)? != 0,
+                        last_seen_ms: r.get(5)?,
+                        version: r.get(6)?,
+                        can_host: r.get::<_, i64>(7)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_peer_status(&self, peer_id: &str, online: bool, last_seen_ms: Option<i64>) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(seen) = last_seen_ms {
+            conn.execute(
+                "UPDATE peers SET online=?1, last_seen_ms=?2 WHERE id=?3",
+                params![if online { 1 } else { 0 }, seen, peer_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE peers SET online=?1 WHERE id=?2",
+                params![if online { 1 } else { 0 }, peer_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_peer_cursor(&self, peer_id: &str, cursor_ms: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE peers SET catalog_cursor_ms=?1 WHERE id=?2",
+            params![cursor_ms, peer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_peer(&self, peer_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM items WHERE owner_device_id=?1", params![peer_id])?;
+        conn.execute("DELETE FROM peers WHERE id=?1", params![peer_id])?;
+        Ok(())
+    }
+
+    pub fn default_port() -> u16 {
+        DEFAULT_PORT
+    }
+}
+
+pub fn default_download_dir() -> String {
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return std::path::PathBuf::from(home)
+            .join("Downloads")
+            .join("muxy")
+            .to_string_lossy()
+            .to_string();
+    }
+    "Downloads/muxy".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_is_single_use_and_respects_expiry() {
+        let db = Database::open_in_memory().unwrap();
+        db.create_pair_pin("123456", now_ms() + 60_000).unwrap();
+        assert!(db.consume_pair_pin("123456").unwrap());
+        assert!(!db.consume_pair_pin("123456").unwrap());
+
+        db.create_pair_pin("999999", now_ms() - 10).unwrap();
+        assert!(!db.consume_pair_pin("999999").unwrap());
+    }
+
+    #[test]
+    fn offline_peer_items_remain_in_merged_catalog() {
+        let db = Database::open_in_memory().unwrap();
+        let local = db.get_identity(DEFAULT_PORT);
+        let peer = DeviceInfo {
+            id: "peer-linux".into(),
+            name: "Linux Box".into(),
+            platform: Platform::Linux,
+            online: false,
+            last_seen_ms: now_ms() - 3600_000,
+            addresses: vec!["100.64.0.9:47820".into()],
+            can_host: true,
+            version: "0.1.0-alpha.1".into(),
+        };
+        db.upsert_peer(&peer, "tok-abc").unwrap();
+        let item = MediaItem {
+            id: "it-1".into(),
+            canonical_key: "hash:abc".into(),
+            folder_id: "f-remote".into(),
+            relative_path: "Frieren/01.mkv".into(),
+            title: "Frieren 01".into(),
+            category: FolderCategory::Anime,
+            size_bytes: 1000,
+            mtime_ms: 100,
+            fast_hash: "abc".into(),
+            container: Some("mkv".into()),
+            updated_at_ms: now_ms(),
+        };
+        db.apply_scan_changes(&peer.id, &[item], &[]).unwrap();
+
+        let catalog = db.merged_catalog(&local).unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert!(!catalog[0].online);
+        assert_eq!(catalog[0].device_name, "Linux Box");
+    }
+}

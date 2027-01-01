@@ -1,0 +1,202 @@
+use crate::db::Database;
+use crate::models::{
+    now_ms, CatalogDelta, DeviceInfo, HeartbeatPayload, PairChallengeRequest, PairChallengeResponse,
+    Platform, DEFAULT_PORT,
+};
+use std::net::UdpSocket;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn detect_tailscale_ip() -> Option<String> {
+    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ip = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.contains('.'))?
+        .to_string();
+    Some(ip)
+}
+
+pub fn detect_lan_ips() -> Vec<String> {
+    let mut ips = Vec::new();
+    // Standard non-connecting UDP route probe discovers the primary outbound LAN IP
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("1.1.1.1:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") && !ip.starts_with("100.") {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
+pub fn local_addresses(port: u16) -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Some(ts) = detect_tailscale_ip() {
+        addrs.push(format!("{ts}:{port}"));
+    }
+    for ip in detect_lan_ips() {
+        let entry = format!("{ip}:{port}");
+        if !addrs.contains(&entry) {
+            addrs.push(entry);
+        }
+    }
+    addrs
+}
+
+pub fn normalize_base_url(address: &str) -> String {
+    let trimmed = address.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains(':') {
+        format!("http://{trimmed}")
+    } else {
+        format!("http://{trimmed}:{DEFAULT_PORT}")
+    }
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub async fn pair_with_remote(
+    db: Arc<Database>,
+    port: u16,
+    target_address: &str,
+    pin: &str,
+) -> Result<DeviceInfo, String> {
+    let identity = db.get_identity(port);
+    let local_device_id = identity.device_id.clone();
+    let req = PairChallengeRequest {
+        pin: pin.trim().to_string(),
+        peer_device_id: identity.device_id,
+        peer_device_name: identity.device_name,
+        peer_platform: Platform::current(),
+        peer_addresses: local_addresses(port),
+        peer_port: Some(port),
+        peer_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+
+    let base = normalize_base_url(target_address);
+    let client = http_client();
+    let resp = client
+        .post(format!("{base}/api/v1/pair/challenge"))
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| format!("DEVICE_OFFLINE: Could not reach {base} ({e})"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("PAIR_FAILED ({status}): {body}"));
+    }
+
+    let paired: PairChallengeResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("PAIR_FAILED: Invalid response from peer ({e})"))?;
+
+    let mut device = paired.device;
+    let host_port = base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+    if !device.addresses.contains(&host_port) {
+        device.addresses.insert(0, host_port);
+    }
+    device.online = true;
+    device.last_seen_ms = now_ms();
+
+    db.upsert_peer(&device, &paired.token)
+        .map_err(|e| e.to_string())?;
+
+    // Pull initial catalog delta right after pairing
+    let _ = sync_single_peer(&client, &db, &local_device_id, &device.id, &device.addresses, &paired.token, 0).await;
+
+    Ok(device)
+}
+
+pub async fn sync_single_peer(
+    client: &reqwest::Client,
+    db: &Database,
+    local_device_id: &str,
+    peer_id: &str,
+    addresses: &[String],
+    auth_token: &str,
+    cursor_ms: i64,
+) -> bool {
+    let payload = HeartbeatPayload {
+        device_id: local_device_id.to_string(),
+        sent_at_ms: now_ms(),
+        catalog_updated_at_ms: db.local_catalog_updated_at(local_device_id),
+    };
+
+    for addr in addresses {
+        let base = normalize_base_url(addr);
+        let hb = client
+            .post(format!("{base}/api/v1/heartbeat"))
+            .bearer_auth(auth_token)
+            .json(&payload)
+            .send()
+            .await;
+
+        if let Ok(resp) = hb {
+            if resp.status().is_success() {
+                let _ = db.set_peer_status(peer_id, true, Some(now_ms()));
+                if let Ok(delta_resp) = client
+                    .get(format!("{base}/api/v1/catalog?since={cursor_ms}"))
+                    .bearer_auth(auth_token)
+                    .send()
+                    .await
+                {
+                    if delta_resp.status().is_success() {
+                        if let Ok(delta) = delta_resp.json::<CatalogDelta>().await {
+                            if !delta.items.is_empty() || !delta.deleted_ids.is_empty() {
+                                let _ = db.apply_scan_changes(peer_id, &delta.items, &delta.deleted_ids);
+                            }
+                            if delta.cursor_ms > cursor_ms {
+                                let _ = db.set_peer_cursor(peer_id, delta.cursor_ms);
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    let _ = db.set_peer_status(peer_id, false, None);
+    false
+}
+
+pub async fn ping_all_peers(db: Arc<Database>, port: u16) {
+    let identity = db.get_identity(port);
+    let peers = match db.list_peers() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let client = http_client();
+    for peer in peers {
+        let _ = sync_single_peer(
+            &client,
+            &db,
+            &identity.device_id,
+            &peer.info.id,
+            &peer.info.addresses,
+            &peer.auth_token,
+            peer.catalog_cursor_ms,
+        )
+        .await;
+    }
+}
