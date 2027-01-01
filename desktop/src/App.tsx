@@ -13,9 +13,12 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Settings,
   Share2,
   Smartphone,
+  Sparkles,
   Square,
+  Star,
   Trash2,
   Wifi,
   WifiOff,
@@ -29,11 +32,14 @@ import {
   formatSpeed,
   muxyApi,
 } from "./lib/api";
+import { FixMatchModal } from "./components/FixMatchModal";
 import { VideoPlayerModal } from "./components/VideoPlayerModal";
 import type {
   CatalogEntry,
   DeviceInfo,
+  EnrichReport,
   FolderCategory,
+  MuxySettings,
   NodeStatus,
   PairingSession,
   PlaybackSource,
@@ -49,7 +55,8 @@ type NavTab =
   | "anime"
   | "transfers"
   | "folders"
-  | "devices";
+  | "devices"
+  | "settings";
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "home", label: "Home" },
@@ -59,6 +66,7 @@ const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "transfers", label: "Transfers" },
   { id: "folders", label: "Folders" },
   { id: "devices", label: "Devices" },
+  { id: "settings", label: "Settings" },
 ];
 
 const CATEGORIES: { value: FolderCategory; label: string }[] = [
@@ -89,6 +97,11 @@ export default function App() {
   const [transfers, setTransfers] = useState<TransferJob[]>([]);
   const [selectedBatch, setSelectedBatch] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
+  const [settings, setSettings] = useState<MuxySettings | null>(null);
+  const [tmdbKeyInput, setTmdbKeyInput] = useState("");
+  const [enriching, setEnriching] = useState(false);
+  const [enrichReport, setEnrichReport] = useState<EnrichReport | null>(null);
+  const [fixMatchEntry, setFixMatchEntry] = useState<CatalogEntry | null>(null);
 
   // Add folder form state
   const [folderLabel, setFolderLabel] = useState("");
@@ -104,18 +117,20 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     if (!muxyApi.isTauri()) return;
     try {
-      const [s, f, c, p, t] = await Promise.all([
+      const [s, f, c, p, t, st] = await Promise.all([
         muxyApi.getNodeStatus(),
         muxyApi.listFolders(),
         muxyApi.listCatalog(),
         muxyApi.listPeers(),
         muxyApi.listTransfers(),
+        muxyApi.getSettings(),
       ]);
       setStatus(s);
       setFolders(f);
       setCatalog(c);
       setPeers(p);
       setTransfers(t);
+      setSettings(st);
       setSelected((prev) => {
         if (prev && c.some((item) => item.id === prev.id)) {
           return c.find((item) => item.id === prev.id) ?? prev;
@@ -223,6 +238,38 @@ export default function App() {
     try {
       const report = await muxyApi.scanFolders();
       setScanReport(report);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnrichMetadata = async (force = false) => {
+    setEnriching(true);
+    setError(null);
+    try {
+      const report = await muxyApi.enrichMetadata(force);
+      setEnrichReport(report);
+      setNotice(
+        `Metadata updated: ${report.enriched} matched, ${report.thumbnails} thumbnail(s), ${report.skipped} skipped.`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setEnriching(false);
+    }
+  };
+
+  const handleSaveTmdbKey = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await muxyApi.setTmdbApiKey(tmdbKeyInput);
+      setTmdbKeyInput("");
+      setNotice("TMDB API key saved locally (never uploaded to Git).");
       await refreshAll();
     } catch (err) {
       setError(String(err));
@@ -756,6 +803,105 @@ export default function App() {
           </div>
         )}
 
+        {/* SETTINGS TAB */}
+        {activeTab === "settings" && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold">Settings</h1>
+              <p className="text-sm text-mutedMeta">
+                Local-only metadata API keys, thumbnails, and library tools. Keys never leave your device.
+              </p>
+            </div>
+
+            <section className="space-y-4 rounded-3xl border border-white/10 bg-slateCard p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Settings className="h-5 w-5 text-ice" />
+                  <h2 className="text-base font-semibold">Metadata & Artwork</h2>
+                </div>
+                <span
+                  className={`rounded-full px-3 py-1 text-xs font-medium ${
+                    settings?.tmdbConfigured
+                      ? "bg-online/15 text-online"
+                      : "bg-amber-500/15 text-amber-300"
+                  }`}
+                >
+                  {settings?.tmdbConfigured
+                    ? `TMDB Key Active (${settings.tmdbSource})`
+                    : "TMDB Key Required for Movies / Series"}
+                </span>
+              </div>
+
+              <p className="text-xs leading-relaxed text-mutedMeta">
+                <strong>Anime (AniList GraphQL)</strong> fetches posters, banners, ratings, and overviews with{" "}
+                <strong>zero API key</strong>. For <strong>Movies & Series</strong>, add your free{" "}
+                <span className="text-ice">TMDB v3 API key</span> below — it is stored locally in SQLite and ignored by Git.
+              </p>
+
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <input
+                  type="password"
+                  value={tmdbKeyInput}
+                  onChange={(e) => setTmdbKeyInput(e.target.value)}
+                  placeholder={
+                    settings?.tmdbConfigured
+                      ? "Enter new TMDB key to replace (or leave blank & click Save to clear)"
+                      : "Paste your TMDB v3 API key..."
+                  }
+                  className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 text-sm text-ice placeholder:text-mutedMeta focus:outline-none"
+                />
+                <button
+                  onClick={() => void handleSaveTmdbKey()}
+                  disabled={busy}
+                  className="rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                >
+                  Save Key
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+                <div className="text-xs text-mutedMeta">
+                  Local video thumbnails (<strong>ffmpeg</strong>):{" "}
+                  <span className={settings?.ffmpegAvailable ? "text-online" : "text-amber-300"}>
+                    {settings?.ffmpegAvailable ? "Detected" : "Not found in PATH"}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => void handleEnrichMetadata(false)}
+                    disabled={enriching}
+                    className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/50 px-4 py-2 text-xs text-ice hover:bg-white/10 disabled:opacity-50"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${enriching ? "animate-pulse" : ""}`} />
+                    {enriching ? "Enriching..." : "Enrich Missing"}
+                  </button>
+                  <button
+                    onClick={() => void handleEnrichMetadata(true)}
+                    disabled={enriching}
+                    className="inline-flex items-center gap-2 rounded-full bg-ice px-4 py-2 text-xs font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                  >
+                    Refresh All Artwork
+                  </button>
+                </div>
+              </div>
+
+              {enrichReport && (
+                <div className="rounded-2xl border border-white/10 bg-obsidian/50 px-4 py-3 text-xs text-mutedMeta">
+                  Matched <strong className="text-ice">{enrichReport.enriched}</strong> · Thumbnails{" "}
+                  <strong className="text-ice">{enrichReport.thumbnails}</strong> · Skipped{" "}
+                  <strong className="text-ice">{enrichReport.skipped}</strong>
+                  {enrichReport.tmdbKeyMissing && (
+                    <span className="ml-2 text-amber-300">(TMDB key missing — skipped Movies/Series lookup)</span>
+                  )}
+                  {enrichReport.errors.length > 0 && (
+                    <div className="mt-1 text-red-300">{enrichReport.errors.slice(0, 3).join(" · ")}</div>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
         {/* FOLDERS TAB */}
         {activeTab === "folders" && (
           <div className="space-y-6">
@@ -766,14 +912,24 @@ export default function App() {
                   Add multiple folders tagged as Movies, Series, Anime, or Personal / Custom.
                 </p>
               </div>
-              <button
-                onClick={handleScan}
-                disabled={busy}
-                className="inline-flex items-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
-              >
-                <RefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} />
-                Scan Now
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => void handleEnrichMetadata(false)}
+                  disabled={enriching}
+                  className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-slateSurface px-4 py-2 text-sm text-ice hover:bg-white/10 disabled:opacity-50"
+                >
+                  <Sparkles className={`h-4 w-4 ${enriching ? "animate-pulse" : ""}`} />
+                  {enriching ? "Enriching..." : "Fetch Artwork"}
+                </button>
+                <button
+                  onClick={handleScan}
+                  disabled={busy}
+                  className="inline-flex items-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} />
+                  Scan Now
+                </button>
+              </div>
             </div>
 
             {scanReport && (
@@ -912,11 +1068,41 @@ export default function App() {
           <div className="space-y-8">
             {/* Hero / Detail Spotlight (Ref #2 + #3) */}
             <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-slateSurface">
-              <div className="muxy-hero-fade px-8 py-10 md:px-12 md:py-14">
+              {selected && (selected.backdropUrl || selected.posterUrl || selected.thumbnailUrl) && (
+                <img
+                  src={selected.backdropUrl || selected.posterUrl || selected.thumbnailUrl}
+                  alt={selected.title}
+                  className={`pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40 transition duration-500 ${
+                    selected.online ? "" : "grayscale blur-sm"
+                  }`}
+                />
+              )}
+              <div className="muxy-hero-fade relative px-8 py-10 md:px-12 md:py-14">
                 <div className="mb-4 flex flex-wrap items-center gap-2">
                   <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium uppercase tracking-wider text-ice">
                     {selected ? selected.category : "Muxy Library"}
                   </span>
+                  {selected?.year && (
+                    <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-ice">
+                      {selected.year}
+                    </span>
+                  )}
+                  {selected?.rating && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-300">
+                      <Star className="h-3 w-3 fill-current" />
+                      {selected.rating.toFixed(1)}
+                    </span>
+                  )}
+                  {selected?.season != null && selected?.episode != null && (
+                    <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-ice">
+                      S{String(selected.season).padStart(2, "0")}E{String(selected.episode).padStart(2, "0")}
+                    </span>
+                  )}
+                  {selected?.season == null && selected?.episode != null && (
+                    <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-ice">
+                      Ep {selected.episode}
+                    </span>
+                  )}
                   {selected && (
                     <span
                       className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
@@ -940,9 +1126,22 @@ export default function App() {
                 <h1 className="max-w-2xl text-3xl font-bold tracking-tight md:text-5xl">
                   {selected ? selected.title : "Ready to Index Your Media"}
                 </h1>
-                <p className="mt-3 max-w-xl text-sm leading-relaxed text-mutedMeta">
+                {selected?.genres && selected.genres.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {selected.genres.slice(0, 4).map((g) => (
+                      <span
+                        key={g}
+                        className="rounded-full border border-white/15 bg-obsidian/40 px-2.5 py-0.5 text-[11px] text-ice/90"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <p className="mt-3 max-w-2xl line-clamp-3 text-sm leading-relaxed text-mutedMeta">
                   {selected
-                    ? `${selected.relativePath} · ${formatBytes(selected.sizeBytes)} · ${selected.container?.toUpperCase() ?? "VIDEO"}`
+                    ? selected.overview ||
+                      `${selected.relativePath} · ${formatBytes(selected.sizeBytes)} · ${selected.container?.toUpperCase() ?? "VIDEO"}`
                     : "Add one or more folders in the Folders tab, or pair another Windows, Linux, or Android device in the Devices tab."}
                 </p>
 
@@ -983,6 +1182,15 @@ export default function App() {
                     <Share2 className="h-4 w-4" />
                     Share Link
                   </button>
+                  {selected && selected.isLocal && (
+                    <button
+                      onClick={() => setFixMatchEntry(selected)}
+                      className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10"
+                    >
+                      <Sparkles className="h-4 w-4" />
+                      Fix Match
+                    </button>
+                  )}
                   <button
                     onClick={() => setActiveTab("folders")}
                     className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10"
@@ -1047,14 +1255,25 @@ export default function App() {
                           : "border-white/10 hover:border-white/25"
                       }`}
                     >
-                      <div className="relative flex h-44 w-full items-center justify-center overflow-hidden">
-                        <div
-                          className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slateSurface via-[#2b3945] to-[#11171d] ${
-                            item.online ? "" : "muxy-offline-poster"
-                          }`}
-                        >
-                          <Film className="h-10 w-10 text-white/20" />
-                        </div>
+                      <div className="relative flex h-56 w-full items-center justify-center overflow-hidden bg-slateSurface">
+                        {item.posterUrl || item.thumbnailUrl ? (
+                          <img
+                            src={item.posterUrl || item.thumbnailUrl}
+                            alt={item.title}
+                            loading="lazy"
+                            className={`h-full w-full object-cover transition duration-300 group-hover:scale-105 ${
+                              item.online ? "" : "muxy-offline-poster"
+                            }`}
+                          />
+                        ) : (
+                          <div
+                            className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slateSurface via-[#2b3945] to-[#11171d] ${
+                              item.online ? "" : "muxy-offline-poster"
+                            }`}
+                          >
+                            <Film className="h-10 w-10 text-white/20" />
+                          </div>
+                        )}
                         {!item.isLocal && item.online && (
                           <button
                             type="button"
@@ -1129,6 +1348,17 @@ export default function App() {
           source={activePlayback}
           onClose={() => setActivePlayback(null)}
           onProgressSaved={() => void refreshAll()}
+        />
+      )}
+
+      {fixMatchEntry && (
+        <FixMatchModal
+          entry={fixMatchEntry}
+          onClose={() => setFixMatchEntry(null)}
+          onApplied={() => {
+            setNotice(`Updated metadata match for "${fixMatchEntry.title}".`);
+            void refreshAll();
+          }}
         />
       )}
     </div>

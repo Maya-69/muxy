@@ -78,6 +78,19 @@ export interface CatalogEntry {
   fastHash: string;
   container?: string;
   updatedAtMs: number;
+  year?: number;
+  season?: number;
+  episode?: number;
+  tmdbId?: number;
+  anilistId?: number;
+  rating?: number;
+  overview?: string;
+  genres?: string[];
+  posterUrl?: string;
+  backdropUrl?: string;
+  thumbnailUrl?: string;
+  matchSource?: string;
+  metadataLocked?: boolean;
   deviceId: string;
   deviceName: string;
   devicePlatform: Platform;
@@ -138,4 +151,33 @@ export interface TransferJob {
   concurrency: number;
   expectedFastHash: string;
   direction?: "download" | "upload";
+}
+
+export interface MetadataCandidate {
+  source: string;
+  externalId: number;
+  title: string;
+  year?: number;
+  rating?: number;
+  overview?: string;
+  genres: string[];
+  posterUrl?: string;
+  backdropUrl?: string;
+}
+
+export interface EnrichReport {
+  enriched: number;
+  thumbnails: number;
+  skipped: number;
+  tmdbKeyMissing: boolean;
+  ffmpegAvailable: boolean;
+  errors: string[];
+}
+
+export interface MuxySettings {
+  deviceName: string;
+  downloadDir: string;
+  tmdbConfigured: boolean;
+  tmdbSource: string;
+  ffmpegAvailable: boolean;
 }

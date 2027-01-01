@@ -1,7 +1,10 @@
 import type {
   CatalogEntry,
   DeviceInfo,
+  EnrichReport,
   FolderCategory,
+  MetadataCandidate,
+  MuxySettings,
   NodeStatus,
   PairingSession,
   PlaybackSource,
@@ -78,6 +81,35 @@ export const muxyApi = {
   resumeTransfer: (jobId: string) => call<void>("resume_transfer", { jobId }),
   cancelTransfer: (jobId: string) => call<void>("cancel_transfer", { jobId }),
   removeTransfer: (jobId: string) => call<void>("remove_transfer", { jobId }),
+  getSettings: () => call<MuxySettings>("get_settings"),
+  setTmdbApiKey: (apiKey: string) =>
+    call<void>("set_tmdb_api_key", { apiKey }),
+  enrichMetadata: (force?: boolean) =>
+    call<EnrichReport>("enrich_metadata", { force: Boolean(force) }),
+  searchMetadataMatches: (
+    query: string,
+    category: FolderCategory,
+    year?: number,
+  ) =>
+    call<MetadataCandidate[]>("search_metadata_matches", {
+      query,
+      category,
+      year: year ?? null,
+    }),
+  applyMetadataMatch: (
+    itemId: string,
+    candidate: MetadataCandidate,
+    season?: number,
+    episode?: number,
+  ) =>
+    call<void>("apply_metadata_match", {
+      itemId,
+      candidate,
+      season: season ?? null,
+      episode: episode ?? null,
+    }),
+  clearMetadataMatch: (itemId: string) =>
+    call<void>("clear_metadata_match", { itemId }),
   pickFolder: async (): Promise<string | null> => {
     if (!isTauri()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");
