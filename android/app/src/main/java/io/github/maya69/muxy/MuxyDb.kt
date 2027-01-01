@@ -8,7 +8,7 @@ import android.os.Build
 import org.json.JSONArray
 import java.util.UUID
 
-class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 4) {
+class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 5) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -91,6 +91,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             """.trimIndent()
         )
         createTransferTables(db)
+        createMetadataTable(db)
 
         val devId = "mx-${UUID.randomUUID().toString().replace("-", "")}"
         val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android Device" }
@@ -114,6 +115,9 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
         if (oldVersion < 4) {
             ensureDirectionColumn(db)
         }
+        if (oldVersion < 5) {
+            createMetadataTable(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -122,7 +126,30 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             createWatchProgressTable(db)
             createTransferTables(db)
             ensureDirectionColumn(db)
+            createMetadataTable(db)
         }
+    }
+
+    private fun createMetadataTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS media_metadata (
+                item_id TEXT PRIMARY KEY,
+                year INTEGER,
+                season INTEGER,
+                episode INTEGER,
+                tmdb_id INTEGER,
+                anilist_id INTEGER,
+                rating REAL,
+                overview TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                poster_url TEXT,
+                backdrop_url TEXT,
+                thumb_url TEXT,
+                match_source TEXT
+            )
+            """.trimIndent()
+        )
     }
 
     private fun ensureDirectionColumn(db: SQLiteDatabase) {
@@ -284,6 +311,49 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                         item.updatedAtMs
                     )
                 )
+                val hasMeta = item.year != null || item.season != null || item.episode != null ||
+                    item.tmdbId != null || item.anilistId != null || item.rating != null ||
+                    !item.overview.isNullOrBlank() || item.genres.isNotEmpty() ||
+                    !item.posterUrl.isNullOrBlank() || !item.backdropUrl.isNullOrBlank() ||
+                    !item.thumbnailUrl.isNullOrBlank()
+                if (hasMeta) {
+                    db.execSQL(
+                        """
+                        INSERT INTO media_metadata (
+                            item_id, year, season, episode, tmdb_id, anilist_id, rating,
+                            overview, genres_json, poster_url, backdrop_url, thumb_url, match_source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(item_id) DO UPDATE SET
+                            year=excluded.year,
+                            season=excluded.season,
+                            episode=excluded.episode,
+                            tmdb_id=excluded.tmdb_id,
+                            anilist_id=excluded.anilist_id,
+                            rating=excluded.rating,
+                            overview=excluded.overview,
+                            genres_json=excluded.genres_json,
+                            poster_url=excluded.poster_url,
+                            backdrop_url=excluded.backdrop_url,
+                            thumb_url=excluded.thumb_url,
+                            match_source=excluded.match_source
+                        """.trimIndent(),
+                        arrayOf<Any?>(
+                            item.id,
+                            item.year,
+                            item.season,
+                            item.episode,
+                            item.tmdbId,
+                            item.anilistId,
+                            item.rating,
+                            item.overview,
+                            JSONArray(item.genres).toString(),
+                            item.posterUrl,
+                            item.backdropUrl,
+                            item.thumbnailUrl,
+                            item.matchSource
+                        )
+                    )
+                }
             }
             val ts = System.currentTimeMillis()
             for (id in deletedIds) {
@@ -347,10 +417,13 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
                    i.owner_device_id, p.name, p.platform, p.online, p.last_seen_ms,
-                   w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id
+                   w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id,
+                   m.year, m.season, m.episode, m.tmdb_id, m.anilist_id, m.rating,
+                   m.overview, m.genres_json, m.poster_url, m.backdrop_url, m.thumb_url, m.match_source
             FROM items i
             LEFT JOIN peers p ON p.id = i.owner_device_id
             LEFT JOIN watch_progress w ON w.canonical_key = i.canonical_key
+            LEFT JOIN media_metadata m ON m.item_id = i.id
             WHERE i.deleted = 0
             ORDER BY i.title COLLATE NOCASE ASC
             """.trimIndent(),
@@ -368,6 +441,10 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                     updatedAtMs = c.getLong(19),
                     updatedByDeviceId = c.getString(20)
                 )
+                val genres = if (c.isNull(28)) emptyList() else runCatching {
+                    val arr = JSONArray(c.getString(28))
+                    (0 until arr.length()).map { arr.getString(it) }
+                }.getOrDefault(emptyList())
                 out.add(
                     CatalogEntry(
                         item = MediaItem(
@@ -381,7 +458,19 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                             mtimeMs = c.getLong(7),
                             fastHash = c.getString(8),
                             container = if (c.isNull(9)) null else c.getString(9),
-                            updatedAtMs = c.getLong(10)
+                            updatedAtMs = c.getLong(10),
+                            year = if (c.isNull(21)) null else c.getInt(21),
+                            season = if (c.isNull(22)) null else c.getInt(22),
+                            episode = if (c.isNull(23)) null else c.getInt(23),
+                            tmdbId = if (c.isNull(24)) null else c.getLong(24),
+                            anilistId = if (c.isNull(25)) null else c.getLong(25),
+                            rating = if (c.isNull(26)) null else c.getDouble(26),
+                            overview = if (c.isNull(27)) null else c.getString(27),
+                            genres = genres,
+                            posterUrl = if (c.isNull(29)) null else c.getString(29),
+                            backdropUrl = if (c.isNull(30)) null else c.getString(30),
+                            thumbnailUrl = if (c.isNull(31)) null else c.getString(31),
+                            matchSource = if (c.isNull(32)) null else c.getString(32)
                         ),
                         deviceId = ownerId,
                         deviceName = if (isLocal) localName else (c.getString(12) ?: "Unknown"),

@@ -567,16 +567,45 @@ private fun MuxyApp(db: MuxyDb) {
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val artUrl = entry.item.backdropUrl ?: entry.item.posterUrl ?: entry.item.thumbnailUrl
+                    if (!artUrl.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(130.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        ) {
+                            MuxyArtworkImage(
+                                url = artUrl,
+                                contentDescription = entry.item.title,
+                                modifier = if (entry.online) Modifier.fillMaxSize()
+                                else Modifier.fillMaxSize().alpha(0.45f).blur(6.dp)
+                            )
+                        }
+                    }
                     Text(
                         "${if (entry.online) "Online" else "Offline"} · ${entry.deviceName}",
                         color = if (entry.online) OnlineGreen else MutedMeta,
                         fontSize = 12.sp
                     )
+                    val metaSub = MuxyMetadataHelpers.formatSubtitle(entry.item)
+                    if (metaSub.isNotBlank()) {
+                        Text(metaSub, color = Ice.copy(alpha = 0.85f), fontSize = 11.sp)
+                    }
                     Text(
                         "${MuxyTitleCleaner.formatBytes(entry.item.sizeBytes)} · ${(entry.item.container ?: "VIDEO").uppercase()}",
                         color = MutedMeta,
                         fontSize = 12.sp
                     )
+                    entry.item.overview?.takeIf { it.isNotBlank() }?.let { ov ->
+                        Text(
+                            ov,
+                            color = MutedMeta,
+                            fontSize = 11.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     if (!entry.isLocal) {
                         Text(
                             "Downloads save to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER} with chunked resume.",
@@ -715,10 +744,30 @@ private fun HomeView(
                         .height(210.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(Brush.linearGradient(listOf(Color(0xFF2D3C49), Obsidian)))
-                        .padding(16.dp),
-                    contentAlignment = Alignment.BottomStart
                 ) {
-                    Column {
+                    val featuredArt = featured.item.backdropUrl ?: featured.item.posterUrl ?: featured.item.thumbnailUrl
+                    if (!featuredArt.isNullOrBlank()) {
+                        MuxyArtworkImage(
+                            url = featuredArt,
+                            contentDescription = featured.item.title,
+                            modifier = if (featured.online) Modifier.fillMaxSize()
+                            else Modifier.fillMaxSize().alpha(0.4f).blur(6.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Obsidian.copy(alpha = 0.88f))
+                                    )
+                                )
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(16.dp)
+                    ) {
                         Text(
                             text = if (featured.online) "ONLINE · ${featured.deviceName.uppercase()}"
                             else "OFFLINE · ${featured.deviceName.uppercase()}",
@@ -736,6 +785,17 @@ private fun HomeView(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val metaSub = MuxyMetadataHelpers.formatSubtitle(featured.item)
+                        if (metaSub.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = metaSub,
+                                color = Ice.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
@@ -863,6 +923,14 @@ private fun LibraryView(
                             else Brush.linearGradient(listOf(Color(0xFF3A3D40), Color(0xFF1A1C1E)))
                         )
                     )
+                    val cardArt = entry.item.posterUrl ?: entry.item.thumbnailUrl
+                    if (!cardArt.isNullOrBlank()) {
+                        MuxyArtworkImage(
+                            url = cardArt,
+                            contentDescription = entry.item.title,
+                            modifier = bgMod
+                        )
+                    }
                     if (!entry.online) {
                         Text(
                             text = "Offline · ${entry.deviceName}",

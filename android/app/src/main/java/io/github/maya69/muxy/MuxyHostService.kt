@@ -317,6 +317,18 @@ private class EmbeddedMuxyServer(
                         put("fastHash", it.fastHash)
                         put("container", it.container)
                         put("updatedAtMs", it.updatedAtMs)
+                        it.year?.let { y -> put("year", y) }
+                        it.season?.let { s -> put("season", s) }
+                        it.episode?.let { e -> put("episode", e) }
+                        it.tmdbId?.let { id -> put("tmdbId", id) }
+                        it.anilistId?.let { id -> put("anilistId", id) }
+                        it.rating?.let { r -> put("rating", r) }
+                        it.overview?.let { ov -> put("overview", ov) }
+                        if (it.genres.isNotEmpty()) put("genres", JSONArray(it.genres))
+                        it.posterUrl?.let { u -> put("posterUrl", u) }
+                        it.backdropUrl?.let { u -> put("backdropUrl", u) }
+                        it.thumbnailUrl?.let { u -> put("thumbnailUrl", u) }
+                        it.matchSource?.let { ms -> put("matchSource", ms) }
                     })
                 }
                 json(Response.Status.OK, JSONObject().apply {

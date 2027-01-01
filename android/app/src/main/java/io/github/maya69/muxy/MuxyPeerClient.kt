@@ -128,21 +128,7 @@ object MuxyPeerClient {
                         val items = mutableListOf<MediaItem>()
                         for (i in 0 until itemsArr.length()) {
                             val o = itemsArr.getJSONObject(i)
-                            items.add(
-                                MediaItem(
-                                    id = o.getString("id"),
-                                    canonicalKey = o.getString("canonicalKey"),
-                                    folderId = o.getString("folderId"),
-                                    relativePath = o.getString("relativePath"),
-                                    title = o.getString("title"),
-                                    category = FolderCategory.fromWire(o.optString("category", "personal")),
-                                    sizeBytes = o.getLong("sizeBytes"),
-                                    mtimeMs = o.getLong("mtimeMs"),
-                                    fastHash = o.getString("fastHash"),
-                                    container = if (o.has("container") && !o.isNull("container")) o.getString("container") else null,
-                                    updatedAtMs = o.getLong("updatedAtMs")
-                                )
-                            )
+                            items.add(parseMediaItemJson(o, peer.addresses, peer.authToken))
                         }
                         val delArr = delta.optJSONArray("deletedIds") ?: JSONArray()
                         val deleted = (0 until delArr.length()).map { delArr.getString(it) }
@@ -191,6 +177,41 @@ object MuxyPeerClient {
         }
         db.markPeerOfflineIfStale(peer.id)
         return false
+    }
+
+    fun parseMediaItemJson(o: JSONObject, peerAddresses: List<String>, authToken: String): MediaItem {
+        val genresArr = o.optJSONArray("genres")
+        val genres = if (genresArr != null) {
+            (0 until genresArr.length()).map { genresArr.getString(it) }
+        } else {
+            emptyList()
+        }
+        fun optStr(k: String): String? = if (o.has(k) && !o.isNull(k)) o.optString(k).takeIf { it.isNotBlank() } else null
+        return MediaItem(
+            id = o.getString("id"),
+            canonicalKey = o.getString("canonicalKey"),
+            folderId = o.getString("folderId"),
+            relativePath = o.getString("relativePath"),
+            title = o.getString("title"),
+            category = FolderCategory.fromWire(o.optString("category", "personal")),
+            sizeBytes = o.getLong("sizeBytes"),
+            mtimeMs = o.getLong("mtimeMs"),
+            fastHash = o.getString("fastHash"),
+            container = optStr("container"),
+            updatedAtMs = o.getLong("updatedAtMs"),
+            year = if (o.has("year") && !o.isNull("year")) o.optInt("year") else null,
+            season = if (o.has("season") && !o.isNull("season")) o.optInt("season") else null,
+            episode = if (o.has("episode") && !o.isNull("episode")) o.optInt("episode") else null,
+            tmdbId = if (o.has("tmdbId") && !o.isNull("tmdbId")) o.optLong("tmdbId") else null,
+            anilistId = if (o.has("anilistId") && !o.isNull("anilistId")) o.optLong("anilistId") else null,
+            rating = if (o.has("rating") && !o.isNull("rating")) o.optDouble("rating") else null,
+            overview = optStr("overview"),
+            genres = genres,
+            posterUrl = MuxyMetadataHelpers.resolveArtworkUrl(optStr("posterUrl"), peerAddresses, authToken),
+            backdropUrl = MuxyMetadataHelpers.resolveArtworkUrl(optStr("backdropUrl"), peerAddresses, authToken),
+            thumbnailUrl = MuxyMetadataHelpers.resolveArtworkUrl(optStr("thumbnailUrl"), peerAddresses, authToken),
+            matchSource = optStr("matchSource")
+        )
     }
 
     fun syncAllPeers(db: MuxyDb) {

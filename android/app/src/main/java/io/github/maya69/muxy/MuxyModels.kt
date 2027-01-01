@@ -45,7 +45,19 @@ data class MediaItem(
     val mtimeMs: Long,
     val fastHash: String,
     val container: String?,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    val year: Int? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val tmdbId: Long? = null,
+    val anilistId: Long? = null,
+    val rating: Double? = null,
+    val overview: String? = null,
+    val genres: List<String> = emptyList(),
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    val thumbnailUrl: String? = null,
+    val matchSource: String? = null
 )
 
 data class WatchProgress(
