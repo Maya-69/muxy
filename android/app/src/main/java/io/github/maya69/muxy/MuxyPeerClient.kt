@@ -36,6 +36,24 @@ object MuxyPeerClient {
         }
     }
 
+    fun fetchPeerFolders(peer: PeerDevice): Result<List<SharedFolder>> = runCatching {
+        val addr = peer.addresses.firstOrNull() ?: error("No address for ${peer.name}")
+        val base = normalizeBaseUrl(addr)
+        val (code, text) = request("$base/api/v1/folders", "GET", peer.authToken)
+        if (code !in 200..299) error("Peer returned HTTP $code")
+        val arr = JSONArray(text)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            SharedFolder(
+                id = o.optString("id"),
+                label = o.optString("label", "Folder"),
+                path = o.optString("path", ""),
+                category = FolderCategory.fromWire(o.optString("category", "movies")),
+                itemCount = o.optInt("itemCount", 0)
+            )
+        }
+    }
+
     private fun request(
         url: String,
         method: String = "GET",

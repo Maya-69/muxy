@@ -10,7 +10,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,21 +39,22 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,13 +68,14 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import androidx.documentfile.provider.DocumentFile
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -82,30 +90,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlin.math.absoluteValue
 
-private val Obsidian = Color(0xFF0F1215)
-private val SlateSurface = Color(0xFF1B2228)
-private val SlateCard = Color(0xFF232B32)
-private val Ice = Color(0xFFE6EDF3)
-private val MutedMeta = Color(0xFF8D98A5)
-private val OnlineGreen = Color(0xFF4ADE80)
-private val OfflineGray = Color(0xFF6B7280)
-
-private val MuxyColors = darkColorScheme(
-    primary = Ice,
-    onPrimary = Obsidian,
-    background = SlateSurface,
-    onBackground = Ice,
-    surface = SlateCard,
-    onSurface = Ice,
-)
-
-private enum class MuxyTab(val label: String) {
-    HOME("Home"),
-    LIBRARY("Library"),
-    TRANSFERS("Queue"),
-    FOLDERS("Folders"),
-    DEVICES("Devices")
+private enum class MuxyTab(val label: String, val icon: ImageVector) {
+    HOME("Home", MuxyIcons.Home),
+    LIBRARY("Library", MuxyIcons.Library),
+    TRANSFERS("Queue", MuxyIcons.Transfers),
+    FOLDERS("Folders", MuxyIcons.Folder),
+    DEVICES("Devices", MuxyIcons.Devices)
 }
 
 class MainActivity : ComponentActivity() {
@@ -114,10 +106,60 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val db = MuxyDb(this)
         setContent {
-            MaterialTheme(colorScheme = MuxyColors) {
-                Surface(modifier = Modifier.fillMaxSize(), color = SlateSurface) {
-                    MuxyApp(db = db)
-                }
+            MuxyRoot(db = db)
+        }
+    }
+}
+
+@Composable
+private fun MuxyRoot(db: MuxyDb) {
+    val context = LocalContext.current
+    var themeId by remember { mutableStateOf(MuxyUiPrefs.loadThemeId(context)) }
+    var animationsEnabled by remember { mutableStateOf(MuxyUiPrefs.loadAnimationsEnabled(context)) }
+    val target = remember(themeId) { MuxyUiPrefs.paletteById(themeId) }
+
+    val animDur = if (animationsEnabled) 260 else 0
+    val bg by animateColorAsState(target.bg, tween(animDur), label = "bg")
+    val navBg by animateColorAsState(target.navBg, tween(animDur), label = "navBg")
+    val surface by animateColorAsState(target.surface, tween(animDur), label = "surface")
+    val card by animateColorAsState(target.card, tween(animDur), label = "card")
+    val accent by animateColorAsState(target.accent, tween(animDur), label = "accent")
+    val accentInk by animateColorAsState(target.accentInk, tween(animDur), label = "accentInk")
+
+    val palette = target.copy(
+        bg = bg,
+        navBg = navBg,
+        surface = surface,
+        card = card,
+        accent = accent,
+        accentInk = accentInk
+    )
+
+    CompositionLocalProvider(LocalMuxyPalette provides palette) {
+        MaterialTheme(
+            colorScheme = darkColorScheme(
+                primary = palette.accent,
+                onPrimary = palette.accentInk,
+                background = palette.bg,
+                onBackground = palette.text,
+                surface = palette.card,
+                onSurface = palette.text
+            )
+        ) {
+            Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
+                MuxyApp(
+                    db = db,
+                    themeId = themeId,
+                    animationsEnabled = animationsEnabled,
+                    onSelectTheme = { id ->
+                        themeId = id
+                        MuxyUiPrefs.saveThemeId(context, id)
+                    },
+                    onToggleAnimations = { enabled ->
+                        animationsEnabled = enabled
+                        MuxyUiPrefs.saveAnimationsEnabled(context, enabled)
+                    }
+                )
             }
         }
     }
@@ -128,7 +170,7 @@ private fun generateQrBitmap(content: String, size: Int = 420): Bitmap {
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     for (x in 0 until size) {
         for (y in 0 until size) {
-            bmp.setPixel(x, y, if (matrix[x, y]) 0xFF0F1215.toInt() else 0xFFE6EDF3.toInt())
+            bmp.setPixel(x, y, if (matrix[x, y]) 0xFF0D1014.toInt() else 0xFFFFFFFF.toInt())
         }
     }
     return bmp
@@ -180,17 +222,26 @@ private fun scanSafFolder(context: android.content.Context, db: MuxyDb, folder: 
 }
 
 @Composable
-private fun MuxyApp(db: MuxyDb) {
+private fun MuxyApp(
+    db: MuxyDb,
+    themeId: String,
+    animationsEnabled: Boolean,
+    onSelectTheme: (String) -> Unit,
+    onToggleAnimations: (Boolean) -> Unit
+) {
+    val p = LocalMuxyPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var tab by remember { mutableStateOf(MuxyTab.HOME) }
+    var showSettings by remember { mutableStateOf(false) }
     var folders by remember { mutableStateOf(emptyList<SharedFolder>()) }
     var catalog by remember { mutableStateOf(emptyList<CatalogEntry>()) }
     var peers by remember { mutableStateOf(emptyList<PeerDevice>()) }
     var transfers by remember { mutableStateOf(emptyList<TransferJob>()) }
     var selectedDetail by remember { mutableStateOf<CatalogEntry?>(null) }
     var selectedCategory by remember { mutableStateOf(FolderCategory.MOVIES) }
+    var libraryFilter by remember { mutableStateOf("All") }
     var statusText by remember { mutableStateOf<String?>(null) }
     var hostRunning by remember { mutableStateOf(MuxyHostService.isRunning) }
 
@@ -208,8 +259,8 @@ private fun MuxyApp(db: MuxyDb) {
             val pair = db.findLocalItemWithFolder(entry.item.id) ?: return
             var doc = DocumentFile.fromTreeUri(context, Uri.parse(pair.second.path))
             val parts = pair.first.relativePath.replace('\\', '/').split('/').filter { it.isNotEmpty() }
-            for (p in parts) {
-                doc = doc?.findFile(p)
+            for (part in parts) {
+                doc = doc?.findFile(part)
             }
             doc?.uri
         } else {
@@ -239,6 +290,7 @@ private fun MuxyApp(db: MuxyDb) {
         val res = MuxyTransferService.enqueueDownload(context, db, entry)
         res.onSuccess {
             statusText = "Queued ${entry.item.title} -> ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}"
+            selectedDetail = null
             tab = MuxyTab.TRANSFERS
             reload()
         }.onFailure { err ->
@@ -295,16 +347,12 @@ private fun MuxyApp(db: MuxyDb) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            }
+            if (!granted) notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
-        // Auto-start peer host server so paired desktop/Linux peers can immediately stream & download
         if (!MuxyHostService.isRunning) {
             MuxyHostService.startSafely(context)
         }
         reload()
-        // Auto-sync peer online/offline state and catalog deltas every 5 seconds
         while (isActive) {
             withContext(Dispatchers.IO) {
                 try {
@@ -314,6 +362,14 @@ private fun MuxyApp(db: MuxyDb) {
             }
             reload()
             delay(5000L)
+        }
+    }
+
+    // Auto-clear transient status banner after 4s
+    LaunchedEffect(statusText) {
+        if (statusText != null) {
+            delay(4000L)
+            statusText = null
         }
     }
 
@@ -327,231 +383,336 @@ private fun MuxyApp(db: MuxyDb) {
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF182026), SlateSurface, Obsidian)))
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(top = 12.dp, bottom = 14.dp, start = 18.dp, end = 18.dp)
-    ) {
-        Column(modifier = Modifier.fillMaxSize().padding(bottom = 76.dp)) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+    // Full-screen Settings overlay
+    if (showSettings) {
+        MuxySettingsScreen(
+            currentThemeId = themeId,
+            animationsEnabled = animationsEnabled,
+            hostRunning = hostRunning,
+            tmdbConfigured = !db.getMeta("tmdb_api_key").isNullOrBlank(),
+            onSelectTheme = onSelectTheme,
+            onToggleAnimations = onToggleAnimations,
+            onToggleHost = {
+                val intent = Intent(context, MuxyHostService::class.java)
+                if (hostRunning) {
+                    context.stopService(intent)
+                    hostRunning = false
+                } else if (MuxyHostService.startSafely(context)) {
+                    hostRunning = true
+                }
+            },
+            onFetchArtwork = {
+                statusText = "Fetching posters & thumbnails..."
+                showSettings = false
+                scope.launch {
+                    val count = withContext(Dispatchers.IO) { MuxyMetadataEnricher.enrichCatalog(context, db) }
+                    statusText = "Updated artwork for $count item(s)"
+                    reload()
+                }
+            },
+            onBack = { showSettings = false }
+        )
+    } else if (selectedDetail != null) {
+        // Full-bleed native Detail Screen (Reference screens 2 & 3!)
+        val entry = selectedDetail!!
+        val baseTitle = entry.item.title.substringBefore(" - ").trim().lowercase()
+        val related = catalog
+            .filter { it.item.category == entry.item.category && it.item.title.lowercase().startsWith(baseTitle.take(12)) }
+            .sortedWith(compareBy({ it.item.season ?: 0 }, { it.item.episode ?: 0 }, { it.item.title }))
+        MuxyDetailScreen(
+            entry = entry,
+            relatedEpisodes = related,
+            onBack = { selectedDetail = null },
+            onPlay = { target ->
+                selectedDetail = null
+                openEntry(target)
+            },
+            onDownload = { target -> startDownload(target) }
+        )
+    } else {
+        // Main Scaffold with clean Top Header + Smooth Animated Tabs + Native Bottom Navigation Bar
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(p.surface.copy(alpha = 0.55f), p.bg, p.bg)))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
             ) {
-                Text("muxy", color = Ice, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                // Clean Native Top Header (Ref #1: circular button left, centered title, bell/badge right)
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(SlateCard.copy(alpha = 0.9f))
-                        .border(1.dp, Color.White.copy(alpha = 0.1f), CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
-                            .background(if (hostRunning) OnlineGreen else OfflineGray)
-                    )
+                            .background(p.card.copy(alpha = 0.85f))
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)
+                            .clickable { showSettings = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(MuxyIcons.Settings, contentDescription = "Settings", tint = p.text, modifier = Modifier.size(19.dp))
+                    }
+
                     Text(
-                        text = if (hostRunning) "Host Live" else "v${BuildConfig.VERSION_NAME}",
-                        color = Ice,
-                        fontSize = 11.sp
+                        text = if (tab == MuxyTab.HOME) "muxy" else tab.label,
+                        color = p.text,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.3.sp
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(p.card.copy(alpha = 0.85f))
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)
+                            .clickable { tab = MuxyTab.TRANSFERS },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(MuxyIcons.Bell, contentDescription = "Queue", tint = p.text, modifier = Modifier.size(19.dp))
+                        if (hasActiveTransfers) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(p.accent)
+                            )
+                        }
+                    }
+                }
+
+                if (statusText != null) {
+                    Text(
+                        text = statusText!!,
+                        color = p.online,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p.card)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }
-            }
 
-            if (statusText != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = statusText!!,
-                    color = OnlineGreen,
-                    fontSize = 12.sp,
+                // Smooth animated tab content
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = tab,
+                        transitionSpec = {
+                            if (animationsEnabled) {
+                                fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                            } else {
+                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                            }
+                        },
+                        label = "tabTransition"
+                    ) { currentTab ->
+                        when (currentTab) {
+                            MuxyTab.HOME -> HomeScreen(
+                                catalog = catalog,
+                                peers = peers,
+                                animationsEnabled = animationsEnabled,
+                                onSelectEntry = { selectedDetail = it },
+                                onPlayEntry = { openEntry(it) },
+                                onViewAllLibrary = { tab = MuxyTab.LIBRARY },
+                                onOpenFolders = { tab = MuxyTab.FOLDERS },
+                                onOpenDevices = { tab = MuxyTab.DEVICES }
+                            )
+
+                            MuxyTab.LIBRARY -> LibraryScreen(
+                                catalog = catalog,
+                                activeFilter = libraryFilter,
+                                onFilterChange = { libraryFilter = it },
+                                onSelect = { selectedDetail = it }
+                            )
+
+                            MuxyTab.TRANSFERS -> TransfersScreen(
+                                transfers = transfers,
+                                onPause = { jobId ->
+                                    MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_PAUSE, jobId)
+                                    reload()
+                                },
+                                onResume = { jobId ->
+                                    MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_RESUME, jobId)
+                                    reload()
+                                },
+                                onCancel = { jobId ->
+                                    MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_CANCEL, jobId)
+                                    reload()
+                                },
+                                onRemove = { jobId ->
+                                    db.deleteTransferJob(jobId)
+                                    reload()
+                                }
+                            )
+
+                            MuxyTab.FOLDERS -> FoldersScreen(
+                                folders = folders,
+                                selectedCategory = selectedCategory,
+                                onCategorySelected = { selectedCategory = it },
+                                onAddFolder = { folderPicker.launch(null) },
+                                onRemoveFolder = { id ->
+                                    db.removeFolder(id)
+                                    reload()
+                                },
+                                onRescanAll = {
+                                    scope.launch {
+                                        val total = withContext(Dispatchers.IO) {
+                                            db.listFolders().sumOf { scanSafFolder(context, db, it) }
+                                        }
+                                        statusText = "Scan complete: $total video file(s)"
+                                        reload()
+                                    }
+                                },
+                                onFetchArtwork = {
+                                    statusText = "Fetching posters & thumbnails..."
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            MuxyMetadataEnricher.enrichCatalog(context, db)
+                                        }
+                                        statusText = "Updated artwork for $count item(s)"
+                                        reload()
+                                    }
+                                }
+                            )
+
+                            MuxyTab.DEVICES -> MuxyDevicesScreen(
+                                db = db,
+                                selfFolders = folders,
+                                catalog = catalog,
+                                peers = peers,
+                                pairingSession = pairingSession,
+                                remoteAddress = remoteAddress,
+                                remotePin = remotePin,
+                                onRemoteAddressChange = { remoteAddress = it },
+                                onRemotePinChange = { remotePin = it.filter(Char::isDigit).take(6) },
+                                onScanQr = {
+                                    qrScanner.launch(
+                                        ScanOptions().apply {
+                                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                            setPrompt("Scan the QR code shown on Muxy Desktop / Linux")
+                                            setBeepEnabled(false)
+                                            setCaptureActivity(PortraitCaptureActivity::class.java)
+                                            setOrientationLocked(true)
+                                        }
+                                    )
+                                },
+                                onGeneratePin = {
+                                    val pin = "%06d".format(SecureRandom().nextInt(1_000_000))
+                                    val exp = System.currentTimeMillis() + 5 * 60 * 1000
+                                    db.createPairPin(pin, exp)
+                                    val addrs = MuxyPeerClient.localAddresses()
+                                    val payload = JSONObject().apply {
+                                        put("app", "muxy")
+                                        put("v", MuxyDefaults.PROTOCOL_VERSION)
+                                        put("deviceId", db.deviceId())
+                                        put("deviceName", db.deviceName())
+                                        put("pin", pin)
+                                        put("addresses", JSONArray(addrs))
+                                        put("port", MuxyDefaults.DEFAULT_PORT)
+                                        put("expiresAtMs", exp)
+                                    }.toString()
+                                    pairingSession = PairingSession(pin, exp, addrs, MuxyDefaults.DEFAULT_PORT, payload)
+                                },
+                                onPairRemote = {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            MuxyPeerClient.pairWithRemote(db, remoteAddress, remotePin)
+                                        }
+                                        res.onSuccess {
+                                            statusText = "Paired with ${it.name}"
+                                            remoteAddress = ""
+                                            remotePin = ""
+                                            reload()
+                                        }.onFailure {
+                                            statusText = it.message ?: "Pairing failed"
+                                        }
+                                    }
+                                },
+                                onPingAll = {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { MuxyPeerClient.syncAllPeers(db) }
+                                        statusText = "Refreshed peer status"
+                                        reload()
+                                    }
+                                },
+                                onRemovePeer = { id ->
+                                    db.removePeer(id)
+                                    reload()
+                                },
+                                qrRenderer = { generateQrBitmap(it, 360) }
+                            )
+                        }
+                    }
+                }
+
+                // Native-feel Bottom Navigation Bar with crisp vector icons (Ref #1)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SlateCard)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            when (tab) {
-                MuxyTab.HOME -> HomeView(
-                    featured = catalog.firstOrNull(),
-                    peers = peers,
-                    onWatchFeatured = { featured -> openEntry(featured) },
-                    onDownloadFeatured = { featured -> startDownload(featured) },
-                    onOpenFolders = { tab = MuxyTab.FOLDERS },
-                    onOpenDevices = { tab = MuxyTab.DEVICES }
-                )
-
-                MuxyTab.LIBRARY -> LibraryView(
-                    catalog = catalog,
-                    onSelect = { entry -> selectedDetail = entry }
-                )
-
-                MuxyTab.TRANSFERS -> TransfersView(
-                    transfers = transfers,
-                    onPause = { jobId ->
-                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_PAUSE, jobId)
-                        reload()
-                    },
-                    onResume = { jobId ->
-                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_RESUME, jobId)
-                        reload()
-                    },
-                    onCancel = { jobId ->
-                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_CANCEL, jobId)
-                        reload()
-                    },
-                    onRemove = { jobId ->
-                        db.deleteTransferJob(jobId)
-                        reload()
-                    }
-                )
-
-                MuxyTab.FOLDERS -> FoldersView(
-                    folders = folders,
-                    selectedCategory = selectedCategory,
-                    onCategorySelected = { selectedCategory = it },
-                    onAddFolder = { folderPicker.launch(null) },
-                    onRemoveFolder = { id ->
-                        db.removeFolder(id)
-                        reload()
-                    },
-                    onRescanAll = {
-                        scope.launch {
-                            val total = withContext(Dispatchers.IO) {
-                                db.listFolders().sumOf { scanSafFolder(context, db, it) }
+                        .background(p.navBg.copy(alpha = 0.96f))
+                        .border(width = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
+                        .navigationBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MuxyTab.entries.forEach { item ->
+                        val active = item == tab
+                        val activeCount = if (item == MuxyTab.TRANSFERS) {
+                            transfers.count { it.status == TransferStatus.RUNNING || it.status == TransferStatus.QUEUED }
+                        } else 0
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { tab = item }
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Box {
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = item.label,
+                                    tint = if (active) p.accent else p.muted.copy(alpha = 0.72f),
+                                    modifier = Modifier.size(21.dp)
+                                )
+                                if (activeCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(p.online)
+                                    )
+                                }
                             }
-                            statusText = "Scan complete: $total video file(s)"
-                            reload()
-                        }
-                    },
-                    onFetchArtwork = {
-                        statusText = "Fetching posters & thumbnails..."
-                        scope.launch {
-                            val count = withContext(Dispatchers.IO) {
-                                MuxyMetadataEnricher.enrichCatalog(context, db)
-                            }
-                            statusText = "Updated artwork for $count item(s)"
-                            reload()
+                            Text(
+                                text = item.label,
+                                color = if (active) p.text else p.muted.copy(alpha = 0.72f),
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
                         }
                     }
-                )
-
-                MuxyTab.DEVICES -> DevicesView(
-                    db = db,
-                    peers = peers,
-                    hostRunning = hostRunning,
-                    pairingSession = pairingSession,
-                    remoteAddress = remoteAddress,
-                    remotePin = remotePin,
-                    onRemoteAddressChange = { remoteAddress = it },
-                    onRemotePinChange = { remotePin = it.filter(Char::isDigit).take(6) },
-                    onToggleHost = {
-                        val intent = Intent(context, MuxyHostService::class.java)
-                        if (hostRunning) {
-                            context.stopService(intent)
-                            hostRunning = false
-                            statusText = "Host service stopped"
-                        } else {
-                            if (MuxyHostService.startSafely(context)) {
-                                hostRunning = true
-                                statusText = "Host service started on port ${MuxyDefaults.DEFAULT_PORT}"
-                            } else {
-                                statusText = MuxyHostService.lastError ?: "Could not start host service"
-                            }
-                        }
-                    },
-                    onScanQr = {
-                        qrScanner.launch(
-                            ScanOptions().apply {
-                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                setPrompt("Scan the QR code shown on Muxy Desktop / Linux")
-                                setBeepEnabled(false)
-                                setCaptureActivity(PortraitCaptureActivity::class.java)
-                                setOrientationLocked(true)
-                            }
-                        )
-                    },
-                    onGeneratePin = {
-                        val pin = "%06d".format(SecureRandom().nextInt(1_000_000))
-                        val exp = System.currentTimeMillis() + 5 * 60 * 1000
-                        db.createPairPin(pin, exp)
-                        val addrs = MuxyPeerClient.localAddresses()
-                        val payload = JSONObject().apply {
-                            put("app", "muxy")
-                            put("v", MuxyDefaults.PROTOCOL_VERSION)
-                            put("deviceId", db.deviceId())
-                            put("deviceName", db.deviceName())
-                            put("pin", pin)
-                            put("addresses", JSONArray(addrs))
-                            put("port", MuxyDefaults.DEFAULT_PORT)
-                            put("expiresAtMs", exp)
-                        }.toString()
-                        pairingSession = PairingSession(pin, exp, addrs, MuxyDefaults.DEFAULT_PORT, payload)
-                    },
-                    onPairRemote = {
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                MuxyPeerClient.pairWithRemote(db, remoteAddress, remotePin)
-                            }
-                            res.onSuccess {
-                                statusText = "Paired with ${it.name}"
-                                remoteAddress = ""
-                                remotePin = ""
-                                reload()
-                            }.onFailure {
-                                statusText = it.message ?: "Pairing failed"
-                            }
-                        }
-                    },
-                    onPingAll = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { MuxyPeerClient.syncAllPeers(db) }
-                            statusText = "Refreshed peer status"
-                            reload()
-                        }
-                    },
-                    onRemovePeer = { id ->
-                        db.removePeer(id)
-                        reload()
-                    }
-                )
-            }
-        }
-
-        // Floating bottom pill nav (Reference #1)
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .clip(CircleShape)
-                .background(Ice)
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            MuxyTab.entries.forEach { item ->
-                val active = item == tab
-                val badge = if (item == MuxyTab.TRANSFERS && hasActiveTransfers) {
-                    " (${transfers.count { it.status == TransferStatus.RUNNING || it.status == TransferStatus.QUEUED }})"
-                } else ""
-                Text(
-                    text = "${item.label}$badge",
-                    color = if (active) Obsidian else SlateCard.copy(alpha = 0.55f),
-                    fontSize = 12.sp,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                    modifier = Modifier.clickable { tab = item }
-                )
+                }
             }
         }
     }
@@ -567,437 +728,428 @@ private fun MuxyApp(db: MuxyDb) {
             }
         )
     }
+}
 
-    selectedDetail?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { selectedDetail = null },
-            containerColor = SlateCard,
-            title = {
-                Text(entry.item.title, color = Ice, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val artUrl = entry.item.backdropUrl ?: entry.item.posterUrl ?: entry.item.thumbnailUrl
-                    if (!artUrl.isNullOrBlank()) {
+@Composable
+private fun HomeScreen(
+    catalog: List<CatalogEntry>,
+    peers: List<PeerDevice>,
+    animationsEnabled: Boolean,
+    onSelectEntry: (CatalogEntry) -> Unit,
+    onPlayEntry: (CatalogEntry) -> Unit,
+    onViewAllLibrary: () -> Unit,
+    onOpenFolders: () -> Unit,
+    onOpenDevices: () -> Unit
+) {
+    val p = LocalMuxyPalette.current
+
+    // First-run welcome card ONLY when unpaired AND catalog empty
+    if (peers.isEmpty() && catalog.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 20.dp),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(p.card)
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("WELCOME TO MUXY", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                Text("Stream & Transfer Across Every Device", color = p.text, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, lineHeight = 30.sp)
+                Text(
+                    "Pair your PC / Linux device or add folders here. Downloads default to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
+                    color = p.muted,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onOpenDevices,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Pair Device", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenFolders,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Add Folders", color = p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val featured = remember(catalog) { catalog.take(10) }
+    val continueWatching = remember(catalog) {
+        catalog
+            .filter { it.progress != null && !it.progress!!.watched && it.progress!!.positionMs > 5000L && it.progress!!.durationMs > 0L }
+            .sortedByDescending { it.progress?.updatedAtMs ?: 0L }
+            .take(5)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp)
+    ) {
+        // Snap-centered Peeking Poster Carousel (Reference Screen 1!)
+        if (featured.isNotEmpty()) {
+            item {
+                val pagerState = rememberPagerState(pageCount = { featured.size })
+                HorizontalPager(
+                    state = pagerState,
+                    contentPadding = PaddingValues(horizontal = 46.dp),
+                    pageSpacing = 14.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) { page ->
+                    val entry = featured[page]
+                    val art = entry.item.posterUrl ?: entry.item.backdropUrl ?: entry.item.thumbnailUrl
+                    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
+                    val scale = if (animationsEnabled) lerp(0.88f, 1f, (1f - pageOffset.coerceIn(0f, 1f))) else 1f
+                    val alpha = if (animationsEnabled) lerp(0.55f, 1f, (1f - pageOffset.coerceIn(0f, 1f))) else 1f
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(0.70f)
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                this.alpha = alpha
+                            }
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(p.card)
+                            .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(24.dp))
+                            .clickable { onSelectEntry(entry) }
+                    ) {
+                        if (!art.isNullOrBlank()) {
+                            MuxyArtworkImage(
+                                url = art,
+                                contentDescription = entry.item.title,
+                                modifier = if (entry.online) Modifier.fillMaxSize()
+                                else Modifier.fillMaxSize().alpha(0.45f).blur(8.dp)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Brush.verticalGradient(listOf(p.card, p.surface, p.bg)))
+                            )
+                        }
+
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(130.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .fillMaxSize()
+                                .background(Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.85f)))
+                        )
+
+                        // Online/Offline pill top-right
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (entry.online) p.online else p.offline)
+                            )
+                            Text(
+                                text = if (entry.online) entry.deviceName else "Offline",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(16.dp)
+                        ) {
+                            Text(
+                                text = entry.item.title,
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val sub = listOfNotNull(
+                                entry.item.year?.toString(),
+                                entry.item.rating?.let { "★ %.1f".format(it) },
+                                entry.item.genres.firstOrNull()
+                            ).joinToString(" · ")
+                            if (sub.isNotBlank()) {
+                                Text(sub, color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Continue Watching Section (Reference Screen 1!)
+        if (continueWatching.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Continue Watching", color = p.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "View all",
+                        color = p.muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable(onClick = onViewAllLibrary)
+                    )
+                }
+            }
+
+            items(continueWatching, key = { "cw-${it.item.id}" }) { entry ->
+                val thumb = entry.item.backdropUrl ?: entry.item.thumbnailUrl ?: entry.item.posterUrl
+                val prog = entry.progress!!
+                val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(p.card)
+                        .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(20.dp))
+                        .clickable { if (entry.online) onPlayEntry(entry) else onSelectEntry(entry) }
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 124.dp, height = 78.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.bg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!thumb.isNullOrBlank()) {
                             MuxyArtworkImage(
-                                url = artUrl,
+                                url = thumb,
+                                contentDescription = entry.item.title,
+                                modifier = if (entry.online) Modifier.fillMaxSize()
+                                else Modifier.fillMaxSize().alpha(0.45f).blur(5.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.85f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(MuxyIcons.Play, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            entry.item.title,
+                            color = p.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${MuxyStreamHelpers.formatDuration(prog.positionMs)} / ${MuxyStreamHelpers.formatDuration(prog.durationMs)}",
+                            color = p.muted,
+                            fontSize = 11.sp
+                        )
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            color = p.accent,
+                            trackColor = p.bg,
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact Device Status Pills
+        if (peers.isNotEmpty()) {
+            item {
+                Text("Connected Devices", color = p.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
+            items(peers, key = { "peer-${it.id}" }) { peer ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(p.surface)
+                        .clickable { onOpenDevices() }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (peer.online) p.online else p.offline)
+                        )
+                        Text(peer.name, color = p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                    Text(
+                        if (peer.online) "Online" else "Offline",
+                        color = if (peer.online) p.online else p.muted,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryScreen(
+    catalog: List<CatalogEntry>,
+    activeFilter: String,
+    onFilterChange: (String) -> Unit,
+    onSelect: (CatalogEntry) -> Unit
+) {
+    val p = LocalMuxyPalette.current
+    val filters = listOf("All", "Movies", "Series", "Anime", "Personal")
+    val filtered = remember(catalog, activeFilter) {
+        if (activeFilter == "All") catalog
+        else catalog.filter { it.item.category.label.equals(activeFilter, ignoreCase = true) }
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            filters.forEach { f ->
+                val active = f == activeFilter
+                Text(
+                    text = f,
+                    color = if (active) p.accentInk else p.muted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (active) p.accent else p.surface)
+                        .clickable { onFilterChange(f) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("No items in this category yet.", color = p.muted, fontSize = 13.sp)
+            }
+            return@Column
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 16.dp)
+        ) {
+            items(filtered, key = { it.item.id }) { entry ->
+                val art = entry.item.posterUrl ?: entry.item.thumbnailUrl
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(entry) },
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(0.68f)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(p.card)
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!art.isNullOrBlank()) {
+                            MuxyArtworkImage(
+                                url = art,
                                 contentDescription = entry.item.title,
                                 modifier = if (entry.online) Modifier.fillMaxSize()
                                 else Modifier.fillMaxSize().alpha(0.45f).blur(6.dp)
                             )
                         }
-                    }
-                    Text(
-                        "${if (entry.online) "Online" else "Offline"} · ${entry.deviceName}",
-                        color = if (entry.online) OnlineGreen else MutedMeta,
-                        fontSize = 12.sp
-                    )
-                    val metaSub = MuxyMetadataHelpers.formatSubtitle(entry.item)
-                    if (metaSub.isNotBlank()) {
-                        Text(metaSub, color = Ice.copy(alpha = 0.85f), fontSize = 11.sp)
-                    }
-                    Text(
-                        "${MuxyTitleCleaner.formatBytes(entry.item.sizeBytes)} · ${(entry.item.container ?: "VIDEO").uppercase()}",
-                        color = MutedMeta,
-                        fontSize = 12.sp
-                    )
-                    entry.item.overview?.takeIf { it.isNotBlank() }?.let { ov ->
-                        Text(
-                            ov,
-                            color = MutedMeta,
-                            fontSize = 11.sp,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (!entry.isLocal) {
-                        Text(
-                            "Downloads save to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER} with chunked resume.",
-                            color = MutedMeta,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!entry.isLocal && entry.online) {
-                        OutlinedButton(
-                            onClick = {
-                                selectedDetail = null
-                                startDownload(entry)
-                            },
-                            shape = CircleShape
-                        ) {
-                            Text("Download", color = Ice, fontSize = 12.sp)
-                        }
-                    }
-                    Button(
-                        enabled = entry.online,
-                        onClick = {
-                            selectedDetail = null
-                            openEntry(entry)
-                        },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
-                    ) {
-                        Text(if (entry.online) "Watch" else "Offline", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { selectedDetail = null }) {
-                    Text("Close", color = MutedMeta, fontSize = 12.sp)
-                }
-            }
-        )
-    }
-}
-
-@Composable
-private fun HomeView(
-    featured: CatalogEntry?,
-    peers: List<PeerDevice>,
-    onWatchFeatured: (CatalogEntry) -> Unit,
-    onDownloadFeatured: (CatalogEntry) -> Unit,
-    onOpenFolders: () -> Unit,
-    onOpenDevices: () -> Unit
-) {
-    // Only show onboarding welcome card when no device is paired AND nothing is indexed
-    if (peers.isEmpty() && featured == null) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(32.dp))
-                .background(Ice)
-                .padding(20.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(250.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Brush.linearGradient(listOf(SlateCard, Color(0xFF2D3C49), Obsidian)))
-                    .padding(20.dp),
-                contentAlignment = Alignment.BottomStart
-            ) {
-                Column {
-                    Text(
-                        text = "WELCOME TO MUXY",
-                        color = MutedMeta,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Ready to Stream & Share",
-                        color = Ice,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Text(
-                text = "Pair a PC/Linux device or add media folders. Downloads default to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
-                color = SlateCard,
-                fontSize = 13.sp,
-                lineHeight = 19.sp
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onOpenDevices,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian, contentColor = Ice),
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Text("Pair Device", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-                OutlinedButton(
-                    onClick = onOpenFolders,
-                    shape = CircleShape,
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Text("Add Folders", color = Obsidian, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-        return
-    }
-
-    // Clean Home state once paired / indexed
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        if (featured != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(SlateCard)
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
-                    .padding(18.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(210.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Brush.linearGradient(listOf(Color(0xFF2D3C49), Obsidian)))
-                ) {
-                    val featuredArt = featured.item.backdropUrl ?: featured.item.posterUrl ?: featured.item.thumbnailUrl
-                    if (!featuredArt.isNullOrBlank()) {
-                        MuxyArtworkImage(
-                            url = featuredArt,
-                            contentDescription = featured.item.title,
-                            modifier = if (featured.online) Modifier.fillMaxSize()
-                            else Modifier.fillMaxSize().alpha(0.4f).blur(6.dp)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        listOf(Color.Transparent, Obsidian.copy(alpha = 0.88f))
-                                    )
-                                )
-                        )
-                    }
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(16.dp)
-                    ) {
-                        Text(
-                            text = if (featured.online) "ONLINE · ${featured.deviceName.uppercase()}"
-                            else "OFFLINE · ${featured.deviceName.uppercase()}",
-                            color = if (featured.online) OnlineGreen else MutedMeta,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.sp
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = featured.item.title,
-                            color = Ice,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val metaSub = MuxyMetadataHelpers.formatSubtitle(featured.item)
-                        if (metaSub.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(2.dp))
+                        if (!entry.online) {
                             Text(
-                                text = metaSub,
-                                color = Ice.copy(alpha = 0.8f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "Offline · ${entry.deviceName}",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
-                    }
-                }
-                Spacer(modifier = Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { onWatchFeatured(featured) },
-                        enabled = featured.online,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian),
-                        modifier = Modifier.weight(1f).height(46.dp)
-                    ) {
-                        val label = if (!featured.online) "Offline"
-                        else if (featured.progress != null && !featured.progress.watched && featured.progress.positionMs > 5000L)
-                            "Resume ${MuxyStreamHelpers.formatDuration(featured.progress.positionMs)}"
-                        else "Watch"
-                        Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (!featured.isLocal && featured.online) {
-                        OutlinedButton(
-                            onClick = { onDownloadFeatured(featured) },
-                            shape = CircleShape,
-                            modifier = Modifier.height(46.dp)
-                        ) {
-                            Text("Download", color = Ice, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(SlateCard)
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("No media indexed yet", color = Ice, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Add a folder on your paired device or here to start streaming.",
-                    color = MutedMeta,
-                    fontSize = 13.sp
-                )
-                OutlinedButton(onClick = onOpenFolders, shape = CircleShape) {
-                    Text("Add Folders", color = Ice, fontSize = 12.sp)
-                }
-            }
-        }
-
-        // Compact live device status strip
-        peers.forEach { peer ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(SlateCard)
-                    .clickable { onOpenDevices() }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(if (peer.online) OnlineGreen else OfflineGray)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(peer.name, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                }
-                Text(
-                    text = if (peer.online) "Online" else "Offline",
-                    color = if (peer.online) OnlineGreen else MutedMeta,
-                    fontSize = 12.sp
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun LibraryView(
-    catalog: List<CatalogEntry>,
-    onSelect: (CatalogEntry) -> Unit
-) {
-    if (catalog.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                "No videos indexed yet. Add folders or pair a device.",
-                color = MutedMeta,
-                fontSize = 14.sp
-            )
-        }
-        return
-    }
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(bottom = 12.dp)
-    ) {
-        items(catalog, key = { it.item.id }) { entry ->
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(SlateCard)
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
-                    .clickable { onSelect(entry) }
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(120.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val bgMod = if (entry.online) {
-                        Modifier.fillMaxSize()
-                    } else {
-                        Modifier.fillMaxSize().alpha(0.45f).blur(6.dp)
-                    }
-                    Box(
-                        modifier = bgMod.background(
-                            if (entry.online) Brush.linearGradient(listOf(Color(0xFF2B3945), Obsidian))
-                            else Brush.linearGradient(listOf(Color(0xFF3A3D40), Color(0xFF1A1C1E)))
-                        )
-                    )
-                    val cardArt = entry.item.posterUrl ?: entry.item.thumbnailUrl
-                    if (!cardArt.isNullOrBlank()) {
-                        MuxyArtworkImage(
-                            url = cardArt,
-                            contentDescription = entry.item.title,
-                            modifier = bgMod
-                        )
-                    }
-                    if (!entry.online) {
-                        Text(
-                            text = "Offline · ${entry.deviceName}",
-                            color = Ice,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Obsidian.copy(alpha = 0.85f))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    val prog = entry.progress
-                    if (prog != null && prog.watched) {
-                        Text(
-                            text = "Watched",
-                            color = Obsidian,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(8.dp)
-                                .clip(CircleShape)
-                                .background(OnlineGreen)
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    } else if (prog != null && prog.durationMs > 0L && prog.positionMs > 5000L) {
-                        val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .background(Color.Black.copy(alpha = 0.6f))
-                        ) {
+                        val prog = entry.progress
+                        if (prog != null && prog.watched) {
+                            Text(
+                                text = "Watched",
+                                color = p.bg,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                                    .clip(CircleShape)
+                                    .background(p.online)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        } else if (prog != null && prog.durationMs > 0L && prog.positionMs > 5000L) {
+                            val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(frac)
+                                    .align(Alignment.BottomStart)
+                                    .fillMaxWidth()
                                     .height(3.dp)
-                                    .background(Ice)
-                            )
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                            ) {
+                                Box(modifier = Modifier.fillMaxWidth(frac).height(3.dp).background(p.accent))
+                            }
                         }
                     }
-                }
-                Column(modifier = Modifier.padding(12.dp)) {
                     Text(
                         text = entry.item.title,
-                        color = Ice,
+                        color = p.text,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = "${entry.deviceName} · ${MuxyTitleCleaner.formatBytes(entry.item.sizeBytes)}",
-                        color = MutedMeta,
+                        color = p.muted,
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1009,24 +1161,25 @@ private fun LibraryView(
 }
 
 @Composable
-private fun TransfersView(
+private fun TransfersScreen(
     transfers: List<TransferJob>,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onCancel: (String) -> Unit,
     onRemove: (String) -> Unit
 ) {
+    val p = LocalMuxyPalette.current
     if (transfers.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
-                "No transfers yet. Tap any remote item in Library to download to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
-                color = MutedMeta,
+                "No transfers yet. Open any remote item to download to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
+                color = p.muted,
                 fontSize = 13.sp
             )
         }
         return
     }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
         items(transfers, key = { it.id }) { job ->
             val isUpload = job.direction == "upload"
             val pct = if (job.totalBytes > 0L) (job.downloadedBytes.toFloat() / job.totalBytes.toFloat()).coerceIn(0f, 1f) else if (job.status == TransferStatus.COMPLETED) 1f else 0f
@@ -1038,59 +1191,55 @@ private fun TransfersView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .background(SlateCard)
+                    .background(p.card)
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(job.title, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            "$statusLabel · $peerLabel · ${job.concurrency}x · ${MuxyTitleCleaner.formatBytes(job.downloadedBytes)} / ${MuxyTitleCleaner.formatBytes(job.totalBytes)}",
-                            color = if (isUpload) Color(0xFF7DD3FC) else MutedMeta,
-                            fontSize = 11.sp
-                        )
-                        if (job.status == TransferStatus.RUNNING) {
-                            val chunksPart = if (!isUpload && job.totalChunks > 0) " · ${job.completedChunks}/${job.totalChunks} chunks" else ""
-                            Text(
-                                "${MuxyTransferHelpers.formatSpeed(job.speedBps)} · ETA ${MuxyTransferHelpers.formatEta(job.etaSeconds)}$chunksPart",
-                                color = OnlineGreen,
-                                fontSize = 11.sp
-                            )
-                        }
-                        if (job.error != null) {
-                            Text(job.error, color = Color(0xFFFCA5A5), fontSize = 11.sp)
-                        }
-                    }
+                Text(job.title, color = p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "$statusLabel · $peerLabel · ${job.concurrency}x · ${MuxyTitleCleaner.formatBytes(job.downloadedBytes)} / ${MuxyTitleCleaner.formatBytes(job.totalBytes)}",
+                    color = if (isUpload) Color(0xFF7DD3FC) else p.muted,
+                    fontSize = 11.sp
+                )
+                if (job.status == TransferStatus.RUNNING) {
+                    val chunksPart = if (!isUpload && job.totalChunks > 0) " · ${job.completedChunks}/${job.totalChunks} chunks" else ""
+                    Text(
+                        "${MuxyTransferHelpers.formatSpeed(job.speedBps)} · ETA ${MuxyTransferHelpers.formatEta(job.etaSeconds)}$chunksPart",
+                        color = p.online,
+                        fontSize = 11.sp
+                    )
+                }
+                if (job.error != null) {
+                    Text(job.error, color = p.danger, fontSize = 11.sp)
                 }
                 LinearProgressIndicator(
                     progress = { pct },
-                    color = if (job.status == TransferStatus.COMPLETED) OnlineGreen else if (isUpload) Color(0xFF38BDF8) else Ice,
-                    trackColor = Obsidian,
+                    color = if (job.status == TransferStatus.COMPLETED) p.online else if (isUpload) Color(0xFF38BDF8) else p.accent,
+                    trackColor = p.bg,
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!isUpload && isActive) {
                         OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
-                            Text("Pause", color = Ice, fontSize = 11.sp)
+                            Text("Pause", color = p.text, fontSize = 11.sp)
                         }
                     }
                     if (canResume) {
                         Button(
                             onClick = { onResume(job.id) },
                             shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk)
                         ) {
                             Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     if (!isUpload && (isActive || canResume)) {
                         TextButton(onClick = { onCancel(job.id) }) {
-                            Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                            Text("Cancel", color = p.danger, fontSize = 11.sp)
                         }
                     } else {
                         TextButton(onClick = { onRemove(job.id) }) {
-                            Text("Remove", color = MutedMeta, fontSize = 11.sp)
+                            Text("Remove", color = p.muted, fontSize = 11.sp)
                         }
                     }
                 }
@@ -1100,7 +1249,7 @@ private fun TransfersView(
 }
 
 @Composable
-private fun FoldersView(
+private fun FoldersScreen(
     folders: List<SharedFolder>,
     selectedCategory: FolderCategory,
     onCategorySelected: (FolderCategory) -> Unit,
@@ -1109,10 +1258,11 @@ private fun FoldersView(
     onRescanAll: () -> Unit,
     onFetchArtwork: () -> Unit
 ) {
+    val p = LocalMuxyPalette.current
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
             "Downloads default to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}",
-            color = MutedMeta,
+            color = p.muted,
             fontSize = 12.sp
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1120,11 +1270,12 @@ private fun FoldersView(
                 val active = cat == selectedCategory
                 Text(
                     text = cat.label,
-                    color = if (active) Obsidian else Ice,
+                    color = if (active) p.accentInk else p.text,
                     fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(if (active) Ice else SlateCard)
+                        .background(if (active) p.accent else p.card)
                         .clickable { onCategorySelected(cat) }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
@@ -1134,221 +1285,37 @@ private fun FoldersView(
             Button(
                 onClick = onAddFolder,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian),
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Pick Folder", fontWeight = FontWeight.SemiBold)
+                Text("Pick Folder", fontWeight = FontWeight.Bold)
             }
-            OutlinedButton(
-                onClick = onRescanAll,
-                shape = CircleShape,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Rescan", color = Ice)
+            OutlinedButton(onClick = onRescanAll, shape = CircleShape, modifier = Modifier.weight(1f)) {
+                Text("Rescan", color = p.text)
             }
         }
-        OutlinedButton(
-            onClick = onFetchArtwork,
-            shape = CircleShape,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Fetch Artwork & Thumbnails", color = Ice, fontSize = 12.sp)
+        OutlinedButton(onClick = onFetchArtwork, shape = CircleShape, modifier = Modifier.fillMaxWidth()) {
+            Text("Fetch Artwork & Thumbnails", color = p.text, fontSize = 12.sp)
         }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
             items(folders, key = { it.id }) { folder ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(SlateCard)
+                        .background(p.card)
                         .padding(14.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(folder.label, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "${folder.category.label} · ${folder.itemCount} file(s)",
-                            color = MutedMeta,
-                            fontSize = 12.sp
-                        )
+                        Text(folder.label, color = p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${folder.category.label} · ${folder.itemCount} file(s)", color = p.muted, fontSize = 12.sp)
                     }
                     TextButton(onClick = { onRemoveFolder(folder.id) }) {
-                        Text("Remove", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                        Text("Remove", color = p.danger, fontSize = 12.sp)
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DevicesView(
-    db: MuxyDb,
-    peers: List<PeerDevice>,
-    hostRunning: Boolean,
-    pairingSession: PairingSession?,
-    remoteAddress: String,
-    remotePin: String,
-    onRemoteAddressChange: (String) -> Unit,
-    onRemotePinChange: (String) -> Unit,
-    onToggleHost: () -> Unit,
-    onScanQr: () -> Unit,
-    onGeneratePin: () -> Unit,
-    onPairRemote: () -> Unit,
-    onPingAll: () -> Unit,
-    onRemovePeer: (String) -> Unit
-) {
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = Ice,
-        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-        focusedTextColor = Ice,
-        unfocusedTextColor = Ice
-    )
-
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onScanQr,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian),
-                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) {
-                    Text("Scan QR from PC / Linux", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onToggleHost,
-                        shape = CircleShape,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(if (hostRunning) "Stop Host" else "Start Host", color = Ice, fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onGeneratePin,
-                        shape = CircleShape,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Show QR / PIN", color = Ice, fontSize = 12.sp)
-                    }
-                    OutlinedButton(onClick = onPingAll, shape = CircleShape) {
-                        Text("Ping", color = Ice, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-
-        if (pairingSession != null) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(SlateCard)
-                        .padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    val bmp = remember(pairingSession.qrPayload) {
-                        generateQrBitmap(pairingSession.qrPayload, 360)
-                    }
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Muxy pairing QR code",
-                        modifier = Modifier.size(160.dp).clip(RoundedCornerShape(12.dp))
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = pairingSession.pin,
-                        color = Ice,
-                        fontSize = 28.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 6.sp
-                    )
-                    Text(
-                        text = pairingSession.addresses.joinToString(" · ").ifEmpty { "Port ${pairingSession.port}" },
-                        color = MutedMeta,
-                        fontSize = 11.sp
-                    )
-                }
-            }
-        }
-
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(SlateCard)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("Pair With PC / Linux", color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                OutlinedTextField(
-                    value = remoteAddress,
-                    onValueChange = onRemoteAddressChange,
-                    placeholder = { Text("100.x.x.x:47820", color = MutedMeta) },
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = remotePin,
-                        onValueChange = onRemotePinChange,
-                        placeholder = { Text("6-digit PIN", color = MutedMeta) },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = onPairRemote,
-                        enabled = remoteAddress.isNotBlank() && remotePin.length == 6,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
-                    ) {
-                        Text("Pair", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                Text(
-                    "This device: ${db.deviceName()} · ${MuxyPeerClient.localAddresses().firstOrNull() ?: "No LAN/Tailscale IP"}",
-                    color = MutedMeta,
-                    fontSize = 11.sp
-                )
-            }
-        }
-
-        items(peers, key = { it.id }) { peer ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(SlateCard)
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(if (peer.online) OnlineGreen else OfflineGray)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(peer.name, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "${if (peer.online) "Online" else "Offline"} · ${peer.addresses.firstOrNull() ?: "No address"}",
-                            color = MutedMeta,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-                TextButton(onClick = { onRemovePeer(peer.id) }) {
-                    Text("Unpair", color = Color(0xFFFCA5A5), fontSize = 12.sp)
                 }
             }
         }
