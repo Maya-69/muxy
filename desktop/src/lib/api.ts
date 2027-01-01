@@ -11,12 +11,18 @@ import type {
 } from "../types/muxy";
 
 function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (typeof window === "undefined") return false;
+  return Boolean(
+    (globalThis as { isTauri?: boolean }).isTauri ||
+      "__TAURI_INTERNALS__" in window,
+  );
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri()) {
-    throw new Error("Tauri runtime not available (preview mode).");
+    throw new Error(
+      "Tauri runtime not available — open the native Muxy desktop window launched by `npm.cmd run tauri dev` (not localhost:1420 in a browser).",
+    );
   }
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
