@@ -137,4 +137,5 @@ export interface TransferJob {
   updatedAtMs: number;
   concurrency: number;
   expectedFastHash: string;
+  direction?: "download" | "upload";
 }

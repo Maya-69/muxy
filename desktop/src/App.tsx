@@ -152,7 +152,7 @@ export default function App() {
         .listTransfers()
         .then(setTransfers)
         .catch(() => {});
-    }, 1_000);
+    }, 500);
     return () => window.clearInterval(fastTimer);
   }, [activeTransferCount]);
 
@@ -480,12 +480,14 @@ export default function App() {
                       : job.status === "completed"
                         ? 100
                         : 0;
+                  const isUpload = job.direction === "upload";
                   const isActive =
                     job.status === "queued" ||
                     job.status === "running" ||
                     job.status === "verifying";
                   const canResume =
-                    job.status === "paused" || job.status === "failed";
+                    !isUpload &&
+                    (job.status === "paused" || job.status === "failed");
                   return (
                     <div
                       key={job.id}
@@ -497,17 +499,24 @@ export default function App() {
                             <span className="truncate text-sm font-semibold text-ice">
                               {job.title}
                             </span>
-                            <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-mutedMeta">
-                              {job.status}
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
+                                isUpload
+                                  ? "bg-sky-400/20 text-sky-300"
+                                  : "bg-white/10 text-mutedMeta"
+                              }`}
+                            >
+                              {isUpload ? `uploading · ${job.status}` : job.status}
                             </span>
                             <span className="rounded-full bg-obsidian/70 px-2 py-0.5 text-[10px] font-mono text-mutedMeta">
                               {job.concurrency}x streams
                             </span>
                           </div>
                           <div className="mt-1 text-xs text-mutedMeta">
-                            From {job.peerName} · {formatBytes(job.downloadedBytes)} /{" "}
+                            {isUpload ? `To ${job.peerName}` : `From ${job.peerName}`} ·{" "}
+                            {formatBytes(job.downloadedBytes)} /{" "}
                             {formatBytes(job.totalBytes)}
-                            {job.totalChunks > 0 &&
+                            {!isUpload && job.totalChunks > 0 &&
                               ` · ${job.completedChunks}/${job.totalChunks} chunks`}
                             {job.status === "running" &&
                               ` · ${formatSpeed(job.speedBps)} · ETA ${formatEta(job.etaSeconds)}`}
@@ -516,44 +525,46 @@ export default function App() {
                             <div className="mt-1 text-xs text-red-300">{job.error}</div>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          {isActive && (
-                            <button
-                              onClick={() => void handleTransferAction(job.id, "pause")}
-                              className="inline-flex items-center gap-1 rounded-full border border-white/15 px-3 py-1 text-xs text-ice hover:bg-white/10"
-                            >
-                              <Pause className="h-3.5 w-3.5" />
-                              Pause
-                            </button>
-                          )}
-                          {canResume && (
-                            <button
-                              onClick={() => void handleTransferAction(job.id, "resume")}
-                              className="inline-flex items-center gap-1 rounded-full bg-ice px-3 py-1 text-xs font-semibold text-obsidian hover:bg-white"
-                            >
-                              <Play className="h-3.5 w-3.5 fill-current" />
-                              Resume
-                            </button>
-                          )}
-                          {(isActive || canResume) && (
-                            <button
-                              onClick={() => void handleTransferAction(job.id, "cancel")}
-                              className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                              Cancel
-                            </button>
-                          )}
-                          {!isActive && (
-                            <button
-                              onClick={() => void handleTransferAction(job.id, "remove")}
-                              className="inline-flex items-center gap-1 rounded-full border border-white/10 px-2.5 py-1 text-xs text-mutedMeta hover:text-ice"
-                              title="Remove from list"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
+                        {!isUpload && (
+                          <div className="flex items-center gap-1.5">
+                            {isActive && (
+                              <button
+                                onClick={() => void handleTransferAction(job.id, "pause")}
+                                className="inline-flex items-center gap-1 rounded-full border border-white/15 px-3 py-1 text-xs text-ice hover:bg-white/10"
+                              >
+                                <Pause className="h-3.5 w-3.5" />
+                                Pause
+                              </button>
+                            )}
+                            {canResume && (
+                              <button
+                                onClick={() => void handleTransferAction(job.id, "resume")}
+                                className="inline-flex items-center gap-1 rounded-full bg-ice px-3 py-1 text-xs font-semibold text-obsidian hover:bg-white"
+                              >
+                                <Play className="h-3.5 w-3.5 fill-current" />
+                                Resume
+                              </button>
+                            )}
+                            {(isActive || canResume) && (
+                              <button
+                                onClick={() => void handleTransferAction(job.id, "cancel")}
+                                className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                                Cancel
+                              </button>
+                            )}
+                            {!isActive && (
+                              <button
+                                onClick={() => void handleTransferAction(job.id, "remove")}
+                                className="inline-flex items-center gap-1 rounded-full border border-white/10 px-2.5 py-1 text-xs text-mutedMeta hover:text-ice"
+                                title="Remove from list"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-obsidian">
                         <div
@@ -562,7 +573,9 @@ export default function App() {
                               ? "bg-online"
                               : job.status === "failed" || job.status === "cancelled"
                                 ? "bg-red-400"
-                                : "bg-ice"
+                                : isUpload
+                                  ? "bg-sky-400"
+                                  : "bg-ice"
                           }`}
                           style={{ width: `${pct.toFixed(1)}%` }}
                         />

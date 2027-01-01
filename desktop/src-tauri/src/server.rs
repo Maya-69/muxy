@@ -5,11 +5,11 @@ use crate::media::{
 };
 use crate::models::{
     now_ms, ApiError, CatalogDelta, DeviceInfo, HealthResponse, HeartbeatPayload,
-    PairChallengeRequest, PairChallengeResponse, Platform, SharedFolder, WatchProgress,
-    PROTOCOL_VERSION,
+    PairChallengeRequest, PairChallengeResponse, Platform, SharedFolder, TransferProgressReport,
+    WatchProgress, PROTOCOL_VERSION,
 };
 use crate::net::local_addresses;
-use crate::transfer::build_manifest;
+use crate::transfer::{build_manifest, TransferManager};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -28,6 +28,7 @@ use tower_http::cors::{Any, CorsLayer};
 pub struct AppState {
     pub db: Arc<Database>,
     pub port: u16,
+    pub transfers: Arc<TransferManager>,
 }
 
 #[derive(Deserialize)]
@@ -536,6 +537,21 @@ async fn transfer_manifest_handler(
     }
 }
 
+async fn transfer_report_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<TransferProgressReport>,
+) -> Response {
+    let peer = match authorize(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    state
+        .transfers
+        .record_upload_report(&peer.id, &peer.name, report);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -554,6 +570,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/catalog", get(catalog_handler))
         .route("/api/v1/stream/:item_id", get(stream_handler))
         .route("/api/v1/transfer/manifest/:item_id", get(transfer_manifest_handler))
+        .route("/api/v1/transfers/report", post(transfer_report_handler))
         .route("/api/v1/subtitles/:item_id", get(subtitles_list_handler))
         .route("/api/v1/subtitles/:item_id/:sub_id", get(subtitle_vtt_handler))
         .route("/api/v1/progress/sync", post(progress_sync_handler))
@@ -597,7 +614,11 @@ mod tests {
         let token = db.local_stream_token();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let router = build_router(AppState { db: db.clone(), port });
+        let router = build_router(AppState {
+            db: db.clone(),
+            port,
+            transfers: Arc::new(TransferManager::new()),
+        });
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });

@@ -384,4 +384,26 @@ pub struct TransferJob {
     pub updated_at_ms: i64,
     pub concurrency: usize,
     pub expected_fast_hash: String,
+    #[serde(default = "default_direction_download")]
+    pub direction: String,
+}
+
+fn default_direction_download() -> String {
+    "download".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressReport {
+    pub transfer_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    pub status: TransferStatus,
+    pub concurrency: usize,
 }

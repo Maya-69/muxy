@@ -20,9 +20,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -50,6 +54,13 @@ class MuxyTransferService : Service() {
         fun stopped(): Boolean = pause.get() || cancel.get()
     }
 
+    data class LiveProgress(
+        val downloadedBytes: Long,
+        val completedChunks: Int,
+        val speedBps: Long,
+        val etaSeconds: Long?
+    )
+
     override fun onCreate() {
         super.onCreate()
         db = MuxyDb(this)
@@ -64,9 +75,7 @@ class MuxyTransferService : Service() {
 
         when (action) {
             ACTION_START, ACTION_RESUME -> {
-                if (jobId != null) {
-                    launchJob(jobId)
-                }
+                if (jobId != null) launchJob(jobId)
             }
             ACTION_PAUSE -> {
                 if (jobId != null) {
@@ -86,9 +95,9 @@ class MuxyTransferService : Service() {
     }
 
     private fun launchJob(jobId: String) {
-        if (activeFlags.containsKey(jobId)) return
         val flags = JobFlags()
-        activeFlags[jobId] = flags
+        // Atomic putIfAbsent guarantees zero duplicate concurrent workers on rapid resume taps
+        if (activeFlags.putIfAbsent(jobId, flags) != null) return
         activeCount.incrementAndGet()
 
         scope.launch {
@@ -104,6 +113,7 @@ class MuxyTransferService : Service() {
                     db.updateTransferStatus(jobId, TransferStatus.FAILED, e.message ?: "Transfer failed")
                 }
             } finally {
+                liveMap.remove(jobId)
                 activeFlags.remove(jobId)
                 if (activeCount.decrementAndGet() <= 0) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -116,8 +126,22 @@ class MuxyTransferService : Service() {
     private suspend fun runJob(jobId: String, flags: JobFlags) {
         val job = db.getTransferJob(jobId) ?: return
         val peer = db.findPeerById(job.peerId) ?: error("DEVICE_OFFLINE: Peer not paired.")
-        val addr = peer.addresses.firstOrNull() ?: error("DEVICE_OFFLINE: No reachable address.")
-        val base = MuxyPeerClient.normalizeBaseUrl(addr)
+        if (peer.addresses.isEmpty()) error("DEVICE_OFFLINE: No reachable address.")
+
+        // Probe all known peer addresses to find whichever responds (Tailscale or LAN)
+        var reachableBase: String? = null
+        var lastErr = ""
+        for (addr in peer.addresses) {
+            val candidate = MuxyPeerClient.normalizeBaseUrl(addr)
+            try {
+                httpGetText("$candidate/api/v1/health", null, timeoutMs = 4000)
+                reachableBase = candidate
+                break
+            } catch (e: Exception) {
+                lastErr = "$candidate (${e.message ?: "unreachable"})"
+            }
+        }
+        val base = reachableBase ?: error("DEVICE_OFFLINE: Could not reach ${peer.name} at $lastErr.")
 
         db.updateTransferStatus(jobId, TransferStatus.RUNNING, null)
 
@@ -137,20 +161,39 @@ class MuxyTransferService : Service() {
         val partFile = File(job.partPath)
         partFile.parentFile?.mkdirs()
         val raf = RandomAccessFile(partFile, "rw")
-        raf.setLength(totalBytes)
+        if (partFile.length() != totalBytes) {
+            raf.setLength(totalBytes)
+        }
         val fileMutex = Mutex()
 
         val pending = ArrayDeque(chunks.filter { !it.second }.map { it.first })
         val queueMutex = Mutex()
-        val doneBytes = AtomicLong(chunks.filter { it.second }.sumOf { it.first.length })
-        val doneCount = AtomicInteger(chunks.count { it.second })
+        val alreadyDoneBytes = chunks.filter { it.second }.sumOf { it.first.length }
+        val alreadyDoneCount = chunks.count { it.second }
+        val completedBytes = AtomicLong(alreadyDoneBytes)
+        val liveBytes = AtomicLong(alreadyDoneBytes)
+        val doneCount = AtomicInteger(alreadyDoneCount)
         val sessionBytes = AtomicLong(0L)
         val startNs = System.nanoTime()
-        val workerCount = job.concurrency.coerceIn(1, 8).coerceAtMost(pending.size.coerceAtLeast(1))
+        val workerCount = job.concurrency.coerceIn(1, 6).coerceAtMost(pending.size.coerceAtLeast(1))
         val streamUrl = "$base/api/v1/stream/${job.itemId}"
-        val totalChunks = chunks.size
+
+        liveMap[jobId] = LiveProgress(alreadyDoneBytes, alreadyDoneCount, 0L, null)
 
         var firstError: Throwable? = null
+        val reportStop = AtomicBoolean(false)
+
+        val reporterJob = scope.launch {
+            while (isActive && !reportStop.get() && !flags.stopped()) {
+                val lb = liveBytes.get()
+                val sb = sessionBytes.get()
+                val elapsed = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.1)
+                val speed = (sb / elapsed).toLong()
+                val eta = if (speed > 0 && totalBytes > lb) ((totalBytes - lb) / speed) + 1 else null
+                sendReport(base, peer.authToken, job, totalBytes, lb, speed, eta, TransferStatus.RUNNING)
+                delay(900L)
+            }
+        }
 
         try {
             coroutineScope {
@@ -158,27 +201,28 @@ class MuxyTransferService : Service() {
                     async(Dispatchers.IO) {
                         while (!flags.stopped() && firstError == null) {
                             val chunk = queueMutex.withLock { pending.pollFirst() } ?: break
+                            val readTracker = AtomicLong(0L)
                             try {
-                                val bytes = downloadAndVerifyChunk(streamUrl, peer.authToken, chunk, totalBytes, flags)
+                                val bytes = downloadAndVerifyChunk(
+                                    streamUrl, peer.authToken, chunk, totalBytes, flags,
+                                    readTracker, liveBytes, sessionBytes, doneCount, startNs, jobId, job.title
+                                )
                                 fileMutex.withLock {
                                     raf.seek(chunk.offset)
                                     raf.write(bytes)
                                 }
-                                val b = doneBytes.addAndGet(chunk.length)
+                                val persisted = completedBytes.addAndGet(chunk.length)
                                 val c = doneCount.incrementAndGet()
-                                val sess = sessionBytes.addAndGet(chunk.length)
                                 val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
-                                val speed = (sess / elapsedSec).toLong()
-                                val eta = if (speed > 0 && totalBytes > b) ((totalBytes - b) / speed) + 1 else 0L
-                                db.markTransferChunkDone(jobId, chunk.index, c, b, speed, eta)
-                                val pct = if (totalBytes > 0) ((b * 100L) / totalBytes).toInt() else 100
-                                updateNotification(
-                                    title = job.title,
-                                    text = "$pct% · ${MuxyTransferHelpers.formatSpeed(speed)} · ETA ${MuxyTransferHelpers.formatEta(eta)}",
-                                    progress = pct,
-                                    jobId = jobId
-                                )
+                                val speed = (sessionBytes.get() / elapsedSec).toLong()
+                                val eta = if (speed > 0 && totalBytes > persisted) ((totalBytes - persisted) / speed) + 1 else 0L
+                                db.markTransferChunkDone(jobId, chunk.index, c, persisted, speed, eta)
                             } catch (t: Throwable) {
+                                val partialRead = readTracker.get()
+                                if (partialRead > 0L) {
+                                    liveBytes.addAndGet(-partialRead)
+                                    sessionBytes.addAndGet(-partialRead)
+                                }
                                 if (!flags.stopped() && firstError == null) {
                                     firstError = t
                                 }
@@ -189,20 +233,28 @@ class MuxyTransferService : Service() {
                 }.awaitAll()
             }
         } finally {
-            raf.fd.sync()
+            reportStop.set(true)
+            reporterJob.cancel()
+            try { raf.fd.sync() } catch (_: Exception) {}
             raf.close()
         }
 
+        val persistedNow = completedBytes.get()
         if (flags.cancel.get()) {
             partFile.delete()
+            sendReport(base, peer.authToken, job, totalBytes, persistedNow, 0L, null, TransferStatus.CANCELLED)
             db.updateTransferStatus(jobId, TransferStatus.CANCELLED, null)
             return
         }
         if (flags.pause.get()) {
+            sendReport(base, peer.authToken, job, totalBytes, persistedNow, 0L, null, TransferStatus.PAUSED)
             db.updateTransferStatus(jobId, TransferStatus.PAUSED, null)
             return
         }
-        firstError?.let { throw it }
+        firstError?.let {
+            sendReport(base, peer.authToken, job, totalBytes, persistedNow, 0L, null, TransferStatus.FAILED)
+            throw it
+        }
 
         db.updateTransferStatus(jobId, TransferStatus.VERIFYING, null)
         if (partFile.length() != totalBytes) {
@@ -212,6 +264,7 @@ class MuxyTransferService : Service() {
         val finalDest = exportToDownloadsMuxy(this@MuxyTransferService, partFile, job.fileName)
         partFile.delete()
         db.markTransferCompleted(jobId, finalDest)
+        sendReport(base, peer.authToken, job, totalBytes, totalBytes, 0L, 0L, TransferStatus.COMPLETED)
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(
             (NOTIF_ID + 100 + (jobId.hashCode() and 0xFF)),
@@ -229,24 +282,57 @@ class MuxyTransferService : Service() {
         token: String,
         chunk: TransferChunkPlan,
         totalBytes: Long,
-        flags: JobFlags
+        flags: JobFlags,
+        readTracker: AtomicLong,
+        liveBytes: AtomicLong,
+        sessionBytes: AtomicLong,
+        doneCount: AtomicInteger,
+        startNs: Long,
+        jobId: String,
+        title: String
     ): ByteArray {
         val end = chunk.offset + chunk.length - 1
         var lastErr: Exception? = null
+        val ioBuf = ByteArray(64 * 1024)
+
         for (attempt in 0 until 4) {
             if (flags.stopped()) throw InterruptedException("Stopped")
             var conn: HttpURLConnection? = null
+            readTracker.set(0L)
             try {
                 conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 5000
-                    readTimeout = 30000
+                    readTimeout = 20000
                     setRequestProperty("Authorization", "Bearer $token")
                     setRequestProperty("Range", "bytes=${chunk.offset}-$end")
                 }
                 val code = conn.responseCode
                 if (code == 206 || (code == 200 && chunk.offset == 0L && chunk.length == totalBytes)) {
-                    val data = conn.inputStream.use { it.readBytes() }
+                    val out = ByteArrayOutputStream(chunk.length.toInt())
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            if (flags.stopped()) throw InterruptedException("Stopped")
+                            val n = input.read(ioBuf)
+                            if (n <= 0) break
+                            out.write(ioBuf, 0, n)
+                            readTracker.addAndGet(n.toLong())
+                            val lb = liveBytes.addAndGet(n.toLong()).coerceAtMost(totalBytes)
+                            val sb = sessionBytes.addAndGet(n.toLong())
+                            val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.05)
+                            val speed = (sb / elapsedSec).toLong()
+                            val eta = if (speed > 0 && totalBytes > lb) ((totalBytes - lb) / speed) + 1 else null
+                            liveMap[jobId] = LiveProgress(lb, doneCount.get(), speed, eta)
+                            val pct = if (totalBytes > 0) ((lb * 100L) / totalBytes).toInt() else 100
+                            updateNotification(
+                                title,
+                                "$pct% · ${MuxyTransferHelpers.formatSpeed(speed)} · ETA ${MuxyTransferHelpers.formatEta(eta)}",
+                                pct,
+                                jobId
+                            )
+                        }
+                    }
+                    val data = out.toByteArray()
                     if (data.size.toLong() != chunk.length) {
                         throw IllegalStateException("Incomplete chunk ${chunk.index}: expected ${chunk.length}, got ${data.size}")
                     }
@@ -261,6 +347,11 @@ class MuxyTransferService : Service() {
                     throw IllegalStateException("Peer returned HTTP $code for chunk ${chunk.index}")
                 }
             } catch (e: Exception) {
+                val partial = readTracker.getAndSet(0L)
+                if (partial > 0L) {
+                    liveBytes.addAndGet(-partial)
+                    sessionBytes.addAndGet(-partial)
+                }
                 lastErr = e
                 if (attempt < 3 && !flags.stopped()) {
                     Thread.sleep(250L shl attempt)
@@ -272,12 +363,50 @@ class MuxyTransferService : Service() {
         throw lastErr ?: IllegalStateException("Chunk ${chunk.index} failed")
     }
 
-    private fun httpGetText(url: String, token: String): String {
+    private fun sendReport(
+        base: String,
+        token: String,
+        job: TransferJob,
+        totalBytes: Long,
+        transferredBytes: Long,
+        speedBps: Long,
+        etaSeconds: Long?,
+        status: TransferStatus
+    ) {
+        try {
+            val payload = JSONObject().apply {
+                put("transferId", job.id)
+                put("itemId", job.itemId)
+                put("title", job.title)
+                put("fileName", job.fileName)
+                put("totalBytes", totalBytes)
+                put("transferredBytes", transferredBytes.coerceAtLeast(0L))
+                put("speedBps", speedBps.coerceAtLeast(0L))
+                if (etaSeconds != null) put("etaSeconds", etaSeconds) else put("etaSeconds", JSONObject.NULL)
+                put("status", status.wire)
+                put("concurrency", job.concurrency)
+            }.toString()
+            val conn = (URL("$base/api/v1/transfers/report").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2000
+                readTimeout = 2000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            }
+            conn.responseCode
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun httpGetText(url: String, token: String?, timeoutMs: Int = 15000): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5000
-            readTimeout = 15000
-            setRequestProperty("Authorization", "Bearer $token")
+            readTimeout = timeoutMs
+            if (token != null) setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Accept", "application/json")
         }
         val code = conn.responseCode
@@ -285,7 +414,7 @@ class MuxyTransferService : Service() {
         val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
         conn.disconnect()
         if (code !in 200..299) {
-            error("Manifest request failed ($code): $text")
+            error("HTTP $code: $text")
         }
         return text
     }
@@ -326,11 +455,7 @@ class MuxyTransferService : Service() {
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Muxy Downloads",
-                NotificationManager.IMPORTANCE_LOW
-            )
+            val ch = NotificationChannel(CHANNEL_ID, "Muxy Downloads", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
     }
@@ -387,6 +512,24 @@ class MuxyTransferService : Service() {
         const val ACTION_PAUSE = "io.github.maya69.muxy.TRANSFER_PAUSE"
         const val ACTION_CANCEL = "io.github.maya69.muxy.TRANSFER_CANCEL"
         const val EXTRA_JOB_ID = "job_id"
+        private val liveMap = ConcurrentHashMap<String, LiveProgress>()
+
+        fun listMergedTransfers(db: MuxyDb): List<TransferJob> {
+            val downloads = db.listTransferJobs().map { job ->
+                val live = liveMap[job.id]
+                if (live != null && (job.status == TransferStatus.RUNNING || job.status == TransferStatus.QUEUED)) {
+                    job.copy(
+                        downloadedBytes = live.downloadedBytes,
+                        completedChunks = live.completedChunks,
+                        speedBps = live.speedBps,
+                        etaSeconds = live.etaSeconds
+                    )
+                } else {
+                    job
+                }
+            }
+            return (MuxyHostService.listActiveUploads() + downloads).sortedByDescending { it.updatedAtMs }
+        }
 
         fun enqueueDownload(context: Context, db: MuxyDb, entry: CatalogEntry): Result<TransferJob> = runCatching {
             if (entry.isLocal) error("Already stored on this device.")

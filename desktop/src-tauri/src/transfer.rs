@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::models::{
     now_ms, FolderCategory, MediaItem, TransferChunk, TransferJob, TransferManifest,
-    TransferStatus,
+    TransferProgressReport, TransferStatus,
 };
 use crate::net::normalize_base_url;
 use crate::scanner::{compute_fast_hash, stable_item_id};
@@ -10,18 +10,18 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 pub const MIN_CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
-/// Compute per-chunk BLAKE3 hashes upfront in the manifest for files up to 512 MiB
-/// so downloads of massive multi-GB remuxes start instantly without blocking.
 pub const MANIFEST_HASH_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHUNK_RETRIES: u32 = 4;
+const UPLOAD_TTL_MS: i64 = 15_000;
 
 pub fn clamp_chunk_size(requested: Option<usize>) -> usize {
     requested
@@ -52,7 +52,7 @@ pub fn adaptive_concurrency(address: &str) -> usize {
     if is_lan {
         2
     } else {
-        6
+        4
     }
 }
 
@@ -91,7 +91,6 @@ pub fn sanitize_file_name(raw: &str) -> String {
     }
 }
 
-/// Generates a non-colliding destination path inside `download_dir`.
 pub fn unique_dest_path(download_dir: &Path, file_name: &str) -> PathBuf {
     let safe = sanitize_file_name(file_name);
     let candidate = download_dir.join(&safe);
@@ -189,26 +188,58 @@ pub fn build_manifest(
     })
 }
 
+#[derive(Clone)]
+pub struct LiveStats {
+    pub downloaded_bytes: u64,
+    pub completed_chunks: usize,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
+    pub status: TransferStatus,
+}
+
 #[derive(Default)]
 pub struct TransferManager {
     controls: Mutex<HashMap<String, Arc<JobControl>>>,
+    live: Mutex<HashMap<String, LiveStats>>,
+    uploads: Mutex<HashMap<String, TransferJob>>,
 }
 
 pub struct JobControl {
     pause: AtomicBool,
     cancel: AtomicBool,
+    notify: Notify,
 }
 
 impl JobControl {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             pause: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            notify: Notify::new(),
         }
     }
 
-    fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.pause.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn trigger_pause(&self) {
+        self.pause.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    pub fn trigger_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn stopped(&self) {
+        loop {
+            if self.is_stopped() {
+                return;
+            }
+            self.notify.notified().await;
+        }
     }
 }
 
@@ -216,27 +247,59 @@ impl TransferManager {
     pub fn new() -> Self {
         Self {
             controls: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
         }
     }
 
-    fn register(&self, job_id: &str) -> Arc<JobControl> {
-        let ctrl = Arc::new(JobControl::new());
-        if let Ok(mut map) = self.controls.lock() {
-            map.insert(job_id.to_string(), ctrl.clone());
+    /// Atomically registers a worker for `job_id`, preventing duplicate concurrent workers.
+    pub fn try_register(&self, job_id: &str) -> Option<Arc<JobControl>> {
+        let mut map = self.controls.lock().ok()?;
+        if map.contains_key(job_id) {
+            return None;
         }
-        ctrl
+        let ctrl = Arc::new(JobControl::new());
+        map.insert(job_id.to_string(), ctrl.clone());
+        Some(ctrl)
     }
 
     fn unregister(&self, job_id: &str) {
         if let Ok(mut map) = self.controls.lock() {
             map.remove(job_id);
         }
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(job_id);
+        }
+    }
+
+    pub fn is_active(&self, job_id: &str) -> bool {
+        self.controls
+            .lock()
+            .map(|m| m.contains_key(job_id))
+            .unwrap_or(false)
+    }
+
+    pub fn update_live(&self, job_id: &str, stats: LiveStats) {
+        if let Ok(mut map) = self.live.lock() {
+            map.insert(job_id.to_string(), stats);
+        }
+    }
+
+    pub fn get_live(&self, job_id: &str) -> Option<LiveStats> {
+        self.live.lock().ok()?.get(job_id).cloned()
     }
 
     pub fn request_pause(&self, job_id: &str) {
         if let Ok(map) = self.controls.lock() {
             if let Some(ctrl) = map.get(job_id) {
-                ctrl.pause.store(true, Ordering::Relaxed);
+                ctrl.trigger_pause();
+            }
+        }
+        if let Ok(mut live) = self.live.lock() {
+            if let Some(s) = live.get_mut(job_id) {
+                s.status = TransferStatus::Paused;
+                s.speed_bps = 0;
+                s.eta_seconds = None;
             }
         }
     }
@@ -244,18 +307,122 @@ impl TransferManager {
     pub fn request_cancel(&self, job_id: &str) {
         if let Ok(map) = self.controls.lock() {
             if let Some(ctrl) = map.get(job_id) {
-                ctrl.cancel.store(true, Ordering::Relaxed);
+                ctrl.trigger_cancel();
             }
         }
+    }
+
+    /// Records a peer-reported upload so the sending device displays live upload progress.
+    pub fn record_upload_report(&self, peer_id: &str, peer_name: &str, report: TransferProgressReport) {
+        let key = format!("{peer_id}::{}", report.transfer_id);
+        let now = now_ms();
+        let Ok(mut map) = self.uploads.lock() else { return };
+        if matches!(report.status, TransferStatus::Cancelled) {
+            map.remove(&key);
+            return;
+        }
+        let job = TransferJob {
+            id: format!("up-{}", report.transfer_id),
+            item_id: report.item_id,
+            canonical_key: String::new(),
+            peer_id: peer_id.to_string(),
+            peer_name: peer_name.to_string(),
+            file_name: report.file_name,
+            title: report.title,
+            category: FolderCategory::Personal,
+            dest_path: String::new(),
+            part_path: String::new(),
+            total_bytes: report.total_bytes,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_chunks: 0,
+            completed_chunks: 0,
+            downloaded_bytes: report.transferred_bytes.min(report.total_bytes),
+            speed_bps: report.speed_bps,
+            eta_seconds: report.eta_seconds,
+            status: report.status,
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            concurrency: report.concurrency.max(1),
+            expected_fast_hash: String::new(),
+            direction: "upload".into(),
+        };
+        map.insert(key, job);
+    }
+
+    pub fn list_uploads(&self) -> Vec<TransferJob> {
+        let now = now_ms();
+        let Ok(mut map) = self.uploads.lock() else { return Vec::new() };
+        map.retain(|_, job| {
+            let age = now.saturating_sub(job.updated_at_ms);
+            match job.status {
+                TransferStatus::Completed => age <= 30_000,
+                TransferStatus::Paused | TransferStatus::Failed => age <= 120_000,
+                _ => age <= UPLOAD_TTL_MS,
+            }
+        });
+        let mut out: Vec<TransferJob> = map.values().cloned().collect();
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        out
+    }
+
+    /// Merges DB download jobs with real-time in-memory byte counters and active incoming uploads.
+    pub fn list_all_transfers(&self, db: &Database) -> Result<Vec<TransferJob>, String> {
+        let mut jobs = db.list_transfer_jobs().map_err(|e| e.to_string())?;
+        for job in &mut jobs {
+            if let Some(live) = self.get_live(&job.id) {
+                job.downloaded_bytes = live.downloaded_bytes.min(job.total_bytes.max(live.downloaded_bytes));
+                job.completed_chunks = live.completed_chunks;
+                job.speed_bps = live.speed_bps;
+                job.eta_seconds = live.eta_seconds;
+                if self.is_active(&job.id) && live.status == TransferStatus::Running {
+                    job.status = TransferStatus::Running;
+                }
+            }
+        }
+        let mut uploads = self.list_uploads();
+        uploads.append(&mut jobs);
+        uploads.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        Ok(uploads)
     }
 }
 
 pub fn transfer_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn send_progress_report(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    job: &TransferJob,
+    transferred_bytes: u64,
+    speed_bps: u64,
+    eta_seconds: Option<u64>,
+    status: TransferStatus,
+) {
+    let payload = TransferProgressReport {
+        transfer_id: job.id.clone(),
+        item_id: job.item_id.clone(),
+        title: job.title.clone(),
+        file_name: job.file_name.clone(),
+        total_bytes: job.total_bytes,
+        transferred_bytes,
+        speed_bps,
+        eta_seconds,
+        status,
+        concurrency: job.concurrency,
+    };
+    let _ = client
+        .post(format!("{base}/api/v1/transfers/report"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(2))
+        .json(&payload)
+        .send()
+        .await;
 }
 
 pub fn enqueue_and_spawn(
@@ -337,6 +504,7 @@ pub fn enqueue_and_spawn(
         updated_at_ms: now,
         concurrency,
         expected_fast_hash: entry.item.fast_hash,
+        direction: "download".into(),
     };
 
     db.insert_transfer_job(&job).map_err(|e| e.to_string())?;
@@ -350,10 +518,14 @@ pub fn spawn_transfer_worker(
     port: u16,
     job_id: String,
 ) {
-    let ctrl = mgr.register(&job_id);
+    // Prevent duplicate concurrent workers for the same job during rapid pause/resume clicks.
+    let Some(ctrl) = mgr.try_register(&job_id) else {
+        return;
+    };
+    let mgr_clone = mgr.clone();
     tauri::async_runtime::spawn(async move {
         let client = transfer_http_client();
-        let res = run_transfer_job(&db, &client, port, &job_id, &ctrl).await;
+        let res = run_transfer_job(&db, &client, port, &job_id, &ctrl, Some(mgr_clone.clone())).await;
         if let Err(err) = res {
             if ctrl.cancel.load(Ordering::Relaxed) {
                 if let Ok(Some(j)) = db.get_transfer_job(&job_id) {
@@ -366,28 +538,26 @@ pub fn spawn_transfer_worker(
                 let _ = db.update_transfer_status(&job_id, TransferStatus::Failed, Some(&err));
             }
         }
-        mgr.unregister(&job_id);
+        mgr_clone.unregister(&job_id);
     });
 }
 
-/// Core resumable transfer loop — decoupled from Tauri runtime for direct unit/fault testing.
+/// Core resumable transfer loop with live byte-level progress & instant pause abort.
 pub async fn run_transfer_job(
     db: &Arc<Database>,
     client: &reqwest::Client,
     port: u16,
     job_id: &str,
     ctrl: &Arc<JobControl>,
+    mgr: Option<Arc<TransferManager>>,
 ) -> Result<(), String> {
     let mut job = db
         .get_transfer_job(job_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Transfer job not found.".to_string())?;
 
-    if ctrl.cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
-    }
-    if ctrl.pause.load(Ordering::Relaxed) {
-        return Err("Paused".into());
+    if ctrl.is_stopped() {
+        return Err("Stopped".into());
     }
 
     let peer = db
@@ -399,17 +569,16 @@ pub async fn run_transfer_job(
         return Err("DEVICE_OFFLINE: No reachable address for peer.".to_string());
     }
 
-    // Try every known peer address (Tailscale & LAN) so the transfer uses whichever is reachable.
+    // Probe every known peer address (Tailscale & LAN) to pick whichever is reachable.
     let mut reachable_base: Option<String> = None;
     let mut last_connect_err = String::new();
     for addr in &peer.info.addresses {
         let candidate = normalize_base_url(addr);
-        match client
-            .get(format!("{candidate}/api/v1/health"))
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-        {
+        let probe = tokio::select! {
+            _ = ctrl.stopped() => return Err("Stopped".into()),
+            r = client.get(format!("{candidate}/api/v1/health")).timeout(Duration::from_secs(4)).send() => r,
+        };
+        match probe {
             Ok(resp) if resp.status().is_success() => {
                 reachable_base = Some(candidate);
                 break;
@@ -449,31 +618,26 @@ pub async fn run_transfer_job(
             "{base}/api/v1/transfer/manifest/{}?chunkSize={DEFAULT_CHUNK_SIZE}",
             job.item_id
         );
-        let resp = client
-            .get(&manifest_url)
-            .bearer_auth(&peer.auth_token)
-            .send()
-            .await
-            .map_err(|e| {
-                let reason = if e.is_timeout() {
-                    "timed out"
-                } else if e.is_connect() {
-                    "connection refused"
-                } else {
-                    "request failed"
-                };
-                format!(
-                    "DEVICE_OFFLINE: Could not fetch transfer manifest from {base} ({reason}). Make sure Host Service is running on {}.",
-                    peer.info.name
-                )
-            })?;
+        let resp = tokio::select! {
+            _ = ctrl.stopped() => return Err("Stopped".into()),
+            r = client.get(&manifest_url).bearer_auth(&peer.auth_token).timeout(Duration::from_secs(20)).send() => r,
+        }
+        .map_err(|e| {
+            let reason = if e.is_timeout() {
+                "timed out"
+            } else if e.is_connect() {
+                "connection refused"
+            } else {
+                "request failed"
+            };
+            format!("DEVICE_OFFLINE: Could not fetch manifest from {base} ({reason}).")
+        })?;
 
         let manifest: TransferManifest = if resp.status().is_success() {
             resp.json()
                 .await
                 .map_err(|e| format!("Invalid transfer manifest: {e}"))?
         } else if resp.status() == reqwest::StatusCode::NOT_FOUND && job.total_bytes > 0 {
-            // Backward-compatible fallback for older peer builds without /transfer/manifest
             TransferManifest {
                 item_id: job.item_id.clone(),
                 file_name: job.file_name.clone(),
@@ -503,7 +667,7 @@ pub async fn run_transfer_job(
             .map_err(|e| e.to_string())?;
     }
 
-    // 2. Ensure .muxy-part exists and is pre-allocated to exact final size
+    // 2. Open .muxy-part without truncating completed chunks on resume
     let part_path = PathBuf::from(&job.part_path);
     if let Some(parent) = part_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -515,16 +679,15 @@ pub async fn run_transfer_job(
         .truncate(false)
         .open(&part_path)
         .map_err(|e| format!("STORAGE_ERROR: Cannot open partial file: {e}"))?;
-    file.set_len(job.total_bytes)
-        .map_err(|e| format!("STORAGE_FULL: Cannot pre-allocate {} bytes ({e})", job.total_bytes))?;
+    let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if current_len != job.total_bytes {
+        file.set_len(job.total_bytes)
+            .map_err(|e| format!("STORAGE_FULL: Cannot pre-allocate {} bytes ({e})", job.total_bytes))?;
+    }
     let shared_file = Arc::new(Mutex::new(file));
 
     let pending: Arc<Mutex<VecDeque<(TransferChunk, bool)>>> = Arc::new(Mutex::new(
-        chunks
-            .iter()
-            .filter(|(_, done)| !*done)
-            .cloned()
-            .collect(),
+        chunks.iter().filter(|(_, done)| !*done).cloned().collect(),
     ));
 
     let already_done_bytes: u64 = chunks
@@ -534,16 +697,62 @@ pub async fn run_transfer_job(
         .sum();
     let already_done_count: usize = chunks.iter().filter(|(_, done)| *done).count();
 
-    let session_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let total_done_bytes = Arc::new(std::sync::atomic::AtomicU64::new(already_done_bytes));
-    let total_done_count = Arc::new(std::sync::atomic::AtomicUsize::new(already_done_count));
+    let session_bytes = Arc::new(AtomicU64::new(0));
+    let completed_bytes = Arc::new(AtomicU64::new(already_done_bytes));
+    let live_bytes = Arc::new(AtomicU64::new(already_done_bytes));
+    let done_count = Arc::new(AtomicUsize::new(already_done_count));
     let started_at = Instant::now();
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let worker_count = job.concurrency.clamp(1, 8).min(pending.lock().unwrap().len().max(1));
-    let stream_url = format!("{base}/api/v1/stream/{}", job.item_id);
     let total_bytes = job.total_bytes;
-    let total_chunks = chunks.len();
+
+    // Seed live stats immediately so UI shows exact resumed progress at t=0
+    if let Some(ref m) = mgr {
+        m.update_live(
+            job_id,
+            LiveStats {
+                downloaded_bytes: already_done_bytes,
+                completed_chunks: already_done_count,
+                speed_bps: 0,
+                eta_seconds: None,
+                status: TransferStatus::Running,
+            },
+        );
+    }
+
+    // Background reporter pushes live upload status to sender peer every 1s
+    let report_stop = Arc::new(AtomicBool::new(false));
+    let report_handle = {
+        let report_stop = report_stop.clone();
+        let client = client.clone();
+        let base = base.clone();
+        let token = peer.auth_token.clone();
+        let job_snap = job.clone();
+        let live_bytes = live_bytes.clone();
+        let session_bytes = session_bytes.clone();
+        let ctrl = ctrl.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(900));
+            while !report_stop.load(Ordering::Relaxed) && !ctrl.is_stopped() {
+                ticker.tick().await;
+                if report_stop.load(Ordering::Relaxed) || ctrl.is_stopped() {
+                    break;
+                }
+                let lb = live_bytes.load(Ordering::Relaxed);
+                let sb = session_bytes.load(Ordering::Relaxed);
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.1);
+                let speed = (sb as f64 / elapsed) as u64;
+                let eta = if speed > 0 && total_bytes > lb {
+                    Some(((total_bytes - lb) as f64 / speed as f64).ceil() as u64)
+                } else {
+                    None
+                };
+                send_progress_report(&client, &base, &token, &job_snap, lb, speed, eta, TransferStatus::Running).await;
+            }
+        })
+    };
+
+    let worker_count = job.concurrency.clamp(1, 6).min(pending.lock().unwrap().len().max(1));
+    let stream_url = format!("{base}/api/v1/stream/{}", job.item_id);
 
     let mut handles = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
@@ -555,9 +764,11 @@ pub async fn run_transfer_job(
         let db = db.clone();
         let job_id = job_id.to_string();
         let ctrl = ctrl.clone();
+        let mgr = mgr.clone();
         let session_bytes = session_bytes.clone();
-        let total_done_bytes = total_done_bytes.clone();
-        let total_done_count = total_done_count.clone();
+        let completed_bytes = completed_bytes.clone();
+        let live_bytes = live_bytes.clone();
+        let done_count = done_count.clone();
         let first_err = first_err.clone();
 
         handles.push(tokio::spawn(async move {
@@ -568,7 +779,23 @@ pub async fn run_transfer_job(
                 let next = { pending.lock().unwrap().pop_front() };
                 let Some((chunk, _)) = next else { break };
 
-                match download_and_verify_chunk(&client, &stream_url, &token, &chunk, total_bytes, &ctrl).await {
+                let res = download_and_verify_chunk(
+                    &client,
+                    &stream_url,
+                    &token,
+                    &chunk,
+                    total_bytes,
+                    &ctrl,
+                    &session_bytes,
+                    &live_bytes,
+                    &done_count,
+                    started_at,
+                    &job_id,
+                    &mgr,
+                )
+                .await;
+
+                match res {
                     Ok(bytes) => {
                         let file_clone = shared_file.clone();
                         let offset = chunk.offset;
@@ -590,28 +817,24 @@ pub async fn run_transfer_job(
                             break;
                         }
 
-                        let done_b = total_done_bytes.fetch_add(chunk.length, Ordering::Relaxed) + chunk.length;
-                        let done_c = total_done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        let sess_b = session_bytes.fetch_add(chunk.length, Ordering::Relaxed) + chunk.length;
+                        let persisted_b = completed_bytes.fetch_add(chunk.length, Ordering::Relaxed) + chunk.length;
+                        let dc = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        let sb = session_bytes.load(Ordering::Relaxed);
                         let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
-                        let speed = (sess_b as f64 / elapsed) as u64;
-                        let eta = if speed > 0 && total_bytes > done_b {
-                            Some(((total_bytes - done_b) as f64 / speed as f64).ceil() as u64)
+                        let speed = (sb as f64 / elapsed) as u64;
+                        let eta = if speed > 0 && total_bytes > persisted_b {
+                            Some(((total_bytes - persisted_b) as f64 / speed as f64).ceil() as u64)
                         } else {
                             Some(0)
                         };
-
-                        let _ = db.mark_transfer_chunk_done(
-                            &job_id,
-                            chunk.index,
-                            done_c,
-                            done_b,
-                            speed,
-                            eta,
-                        );
-                        let _ = total_chunks;
+                        let _ = db.mark_transfer_chunk_done(&job_id, chunk.index, dc, persisted_b, speed, eta);
                     }
-                    Err(err) => {
+                    Err((err, bytes_read_in_attempt)) => {
+                        // Roll back uncommitted live bytes from aborted/failed chunk so progress stays exact on resume!
+                        if bytes_read_in_attempt > 0 {
+                            live_bytes.fetch_sub(bytes_read_in_attempt.min(live_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                            session_bytes.fetch_sub(bytes_read_in_attempt.min(session_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        }
                         if !ctrl.is_stopped() {
                             let mut guard = first_err.lock().unwrap();
                             if guard.is_none() {
@@ -629,23 +852,32 @@ pub async fn run_transfer_job(
         let _ = h.await;
     }
 
+    report_stop.store(true, Ordering::Relaxed);
+    report_handle.abort();
+
+    // Flush written completed chunks to disk immediately even on pause/failure
+    {
+        let f = shared_file.lock().unwrap();
+        let _ = f.sync_all();
+    }
+    drop(shared_file);
+
+    let persisted_now = completed_bytes.load(Ordering::Relaxed);
     if ctrl.cancel.load(Ordering::Relaxed) {
+        send_progress_report(client, &base, &peer.auth_token, &job, persisted_now, 0, None, TransferStatus::Cancelled).await;
         return Err("Cancelled".into());
     }
     if ctrl.pause.load(Ordering::Relaxed) {
+        let _ = db.mark_transfer_progress_only(job_id, done_count.load(Ordering::Relaxed), persisted_now);
+        send_progress_report(client, &base, &peer.auth_token, &job, persisted_now, 0, None, TransferStatus::Paused).await;
         return Err("Paused".into());
     }
-    if let Some(err) = first_err.lock().unwrap().take() {
+    let taken_err = first_err.lock().unwrap().take();
+    if let Some(err) = taken_err {
+        let _ = db.mark_transfer_progress_only(job_id, done_count.load(Ordering::Relaxed), persisted_now);
+        send_progress_report(client, &base, &peer.auth_token, &job, persisted_now, 0, None, TransferStatus::Failed).await;
         return Err(err);
     }
-
-    // 3. Flush file handle and verify assembled file before atomic rename
-    {
-        let f = shared_file.lock().unwrap();
-        f.sync_all()
-            .map_err(|e| format!("STORAGE_ERROR: Flush failed ({e})"))?;
-    }
-    drop(shared_file);
 
     db.update_transfer_status(job_id, TransferStatus::Verifying, None)
         .map_err(|e| e.to_string())?;
@@ -660,7 +892,6 @@ pub async fn run_transfer_job(
         ));
     }
 
-    // Enforce BLAKE3 fast_hash match when the source uses full 64-hex BLAKE3 (Desktop peers)
     if job.expected_fast_hash.len() == 64 {
         let pp = part_path.clone();
         let expected = job.expected_fast_hash.clone();
@@ -674,7 +905,6 @@ pub async fn run_transfer_job(
         }
     }
 
-    // 4. Atomic rename into Downloads/muxy
     let dest_path = PathBuf::from(&job.dest_path);
     if let Some(parent) = dest_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -682,12 +912,13 @@ pub async fn run_transfer_job(
     std::fs::rename(&part_path, &dest_path)
         .map_err(|e| format!("STORAGE_ERROR: Could not finalize downloaded file ({e})"))?;
 
-    // 5. Auto-index the downloaded file into local library
     let _ = index_downloaded_file(db, port, &dest_path, job.category, &job.title, &job.canonical_key);
     let _ = db.mark_transfer_completed(job_id);
+    send_progress_report(client, &base, &peer.auth_token, &job, job.total_bytes, 0, Some(0), TransferStatus::Completed).await;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_and_verify_chunk(
     client: &reqwest::Client,
     stream_url: &str,
@@ -695,59 +926,106 @@ async fn download_and_verify_chunk(
     chunk: &TransferChunk,
     total_bytes: u64,
     ctrl: &Arc<JobControl>,
-) -> Result<Vec<u8>, String> {
+    session_bytes: &Arc<AtomicU64>,
+    live_bytes: &Arc<AtomicU64>,
+    done_count: &Arc<AtomicUsize>,
+    started_at: Instant,
+    job_id: &str,
+    mgr: &Option<Arc<TransferManager>>,
+) -> Result<Vec<u8>, (String, u64)> {
     let end = chunk.offset + chunk.length - 1;
     let range_val = format!("bytes={}-{}", chunk.offset, end);
     let mut last_err = String::new();
 
     for attempt in 0..MAX_CHUNK_RETRIES {
         if ctrl.is_stopped() {
-            return Err("Stopped".into());
+            return Err(("Stopped".into(), 0));
         }
-        let resp = client
-            .get(stream_url)
-            .bearer_auth(token)
-            .header(RANGE, &range_val)
-            .send()
-            .await;
+        let resp_res = tokio::select! {
+            _ = ctrl.stopped() => return Err(("Stopped".into(), 0)),
+            r = client.get(stream_url).bearer_auth(token).header(RANGE, &range_val).send() => r,
+        };
 
-        match resp {
-            Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                || (r.status() == reqwest::StatusCode::OK && chunk.offset == 0 && chunk.length == total_bytes) =>
+        let mut received_in_attempt = 0u64;
+        match resp_res {
+            Ok(mut r)
+                if r.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    || (r.status() == reqwest::StatusCode::OK && chunk.offset == 0 && chunk.length == total_bytes) =>
             {
-                match r.bytes().await {
-                    Ok(buf) => {
-                        if buf.len() as u64 != chunk.length {
-                            last_err = format!(
-                                "Incomplete chunk {}: expected {} bytes, got {}.",
-                                chunk.index,
-                                chunk.length,
-                                buf.len()
-                            );
-                        } else if let Some(ref expected) = chunk.blake3 {
-                            let actual = blake3::hash(&buf).to_hex().to_string();
-                            if &actual == expected {
-                                return Ok(buf.to_vec());
+                let mut buf = Vec::with_capacity(chunk.length as usize);
+                let mut read_failed: Option<String> = None;
+
+                loop {
+                    let next = tokio::select! {
+                        _ = ctrl.stopped() => return Err(("Stopped".into(), received_in_attempt)),
+                        c = tokio::time::timeout(Duration::from_secs(20), r.chunk()) => c,
+                    };
+                    match next {
+                        Ok(Ok(Some(piece))) => {
+                            let n = piece.len() as u64;
+                            buf.extend_from_slice(&piece);
+                            received_in_attempt += n;
+                            let lb = live_bytes.fetch_add(n, Ordering::Relaxed) + n;
+                            let sb = session_bytes.fetch_add(n, Ordering::Relaxed) + n;
+                            if let Some(ref m) = mgr {
+                                let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                                let speed = (sb as f64 / elapsed) as u64;
+                                let eta = if speed > 0 && total_bytes > lb {
+                                    Some(((total_bytes - lb) as f64 / speed as f64).ceil() as u64)
+                                } else {
+                                    None
+                                };
+                                m.update_live(
+                                    job_id,
+                                    LiveStats {
+                                        downloaded_bytes: lb.min(total_bytes),
+                                        completed_chunks: done_count.load(Ordering::Relaxed),
+                                        speed_bps: speed,
+                                        eta_seconds: eta,
+                                        status: TransferStatus::Running,
+                                    },
+                                );
                             }
-                            last_err = format!(
-                                "CHECKSUM_MISMATCH: Chunk {} failed BLAKE3 verification.",
-                                chunk.index
-                            );
-                        } else {
-                            return Ok(buf.to_vec());
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            read_failed = Some(format!("Network read error on chunk {}: {e}", chunk.index));
+                            break;
+                        }
+                        Err(_) => {
+                            read_failed = Some(format!("Timed out reading chunk {}.", chunk.index));
+                            break;
                         }
                     }
-                    Err(e) => {
-                        last_err = format!("Network read error on chunk {}: {e}", chunk.index);
+                }
+
+                if let Some(err) = read_failed {
+                    live_bytes.fetch_sub(received_in_attempt.min(live_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    session_bytes.fetch_sub(received_in_attempt.min(session_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    last_err = err;
+                } else if buf.len() as u64 != chunk.length {
+                    live_bytes.fetch_sub(received_in_attempt.min(live_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    session_bytes.fetch_sub(received_in_attempt.min(session_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    last_err = format!(
+                        "Incomplete chunk {}: expected {} bytes, got {}.",
+                        chunk.index,
+                        chunk.length,
+                        buf.len()
+                    );
+                } else if let Some(ref expected) = chunk.blake3 {
+                    let actual = blake3::hash(&buf).to_hex().to_string();
+                    if &actual == expected {
+                        return Ok(buf);
                     }
+                    live_bytes.fetch_sub(received_in_attempt.min(live_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    session_bytes.fetch_sub(received_in_attempt.min(session_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    last_err = format!("CHECKSUM_MISMATCH: Chunk {} failed BLAKE3 verification.", chunk.index);
+                } else {
+                    return Ok(buf);
                 }
             }
             Ok(r) => {
-                last_err = format!(
-                    "Peer returned HTTP {} for chunk {}.",
-                    r.status(),
-                    chunk.index
-                );
+                last_err = format!("Peer returned HTTP {} for chunk {}.", r.status(), chunk.index);
             }
             Err(e) => {
                 last_err = format!("Network error on chunk {}: {e}", chunk.index);
@@ -756,11 +1034,14 @@ async fn download_and_verify_chunk(
 
         if attempt + 1 < MAX_CHUNK_RETRIES && !ctrl.is_stopped() {
             let backoff_ms = 250u64 * (1u64 << attempt);
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            tokio::select! {
+                _ = ctrl.stopped() => return Err(("Stopped".into(), 0)),
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
         }
     }
 
-    Err(last_err)
+    Err((last_err, 0))
 }
 
 fn index_downloaded_file(
@@ -827,8 +1108,8 @@ mod tests {
         assert_eq!(adaptive_concurrency("192.168.1.44:47820"), 2);
         assert_eq!(adaptive_concurrency("10.0.0.5:47820"), 2);
         assert_eq!(adaptive_concurrency("172.16.4.2:47820"), 2);
-        assert_eq!(adaptive_concurrency("100.88.208.60:47820"), 6);
-        assert_eq!(adaptive_concurrency("172.32.0.1:47820"), 6);
+        assert_eq!(adaptive_concurrency("100.64.0.2:47820"), 4);
+        assert_eq!(adaptive_concurrency("172.32.0.1:47820"), 4);
     }
 
     #[test]
@@ -850,7 +1131,6 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_resumes_after_partial_drop_and_matches_blake3() {
-        // Set up source peer with ~300 KiB payload across 5 chunks (64 KiB each)
         let tmp = std::env::temp_dir().join(format!("muxy_tx_test_{}", Uuid::new_v4()));
         let src_dir = tmp.join("src");
         let dst_dir = tmp.join("dst");
@@ -864,6 +1144,7 @@ mod tests {
         let expected_full = blake3::hash(&payload).to_hex().to_string();
 
         let src_db = Arc::new(Database::open_in_memory().unwrap());
+        let src_mgr = Arc::new(TransferManager::new());
         let src_id = src_db.get_identity(0);
         let src_folder = src_db
             .add_folder("Anime", &src_dir.to_string_lossy(), FolderCategory::Anime)
@@ -889,10 +1170,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(AppState { db: src_db, port })).await;
+            let _ = axum::serve(
+                listener,
+                build_router(AppState {
+                    db: src_db,
+                    port,
+                    transfers: src_mgr,
+                }),
+            )
+            .await;
         });
 
-        // Destination client DB with paired source peer
         let dst_db = Arc::new(Database::open_in_memory().unwrap());
         dst_db
             .set_meta("download_dir", &dst_dir.to_string_lossy())
@@ -909,7 +1197,6 @@ mod tests {
         };
         dst_db.upsert_peer(&peer, &token).unwrap();
 
-        // Simulate a mid-transfer crash: build manifest, pre-write chunks 0..2, mark only chunks 0..2 done
         let manifest =
             build_manifest("ep-1", "episode01.mkv", &src_file, &src_fast_hash, Some(MIN_CHUNK_SIZE), Some(true)).unwrap();
         assert_eq!(manifest.chunks.len(), 5);
@@ -948,6 +1235,7 @@ mod tests {
             updated_at_ms: now,
             concurrency: 2,
             expected_fast_hash: src_fast_hash.clone(),
+            direction: "download".into(),
         };
         dst_db.insert_transfer_job(&job).unwrap();
         dst_db
@@ -960,10 +1248,9 @@ mod tests {
             .mark_transfer_chunk_done("tx-resume", 1, 2, (2 * MIN_CHUNK_SIZE) as u64, 1000, Some(1))
             .unwrap();
 
-        // Resume remaining chunks (2, 3, 4) -> verify final BLAKE3 & local auto-index
         let ctrl = Arc::new(JobControl::new());
         let client = transfer_http_client();
-        run_transfer_job(&dst_db, &client, 0, "tx-resume", &ctrl)
+        run_transfer_job(&dst_db, &client, 0, "tx-resume", &ctrl, None)
             .await
             .expect("resume transfer should succeed");
 
@@ -977,5 +1264,15 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duplicate_worker_registration_is_blocked() {
+        let mgr = TransferManager::new();
+        let c1 = mgr.try_register("job-1");
+        assert!(c1.is_some());
+        assert!(mgr.try_register("job-1").is_none());
+        mgr.unregister("job-1");
+        assert!(mgr.try_register("job-1").is_some());
     }
 }

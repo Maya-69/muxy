@@ -231,7 +231,7 @@ private fun MuxyApp(db: MuxyDb) {
         folders = db.listFolders()
         catalog = db.mergedCatalog()
         peers = db.listPeers()
-        transfers = db.listTransferJobs()
+        transfers = MuxyTransferService.listMergedTransfers(db)
         hostRunning = MuxyHostService.isRunning
     }
 
@@ -320,10 +320,10 @@ private fun MuxyApp(db: MuxyDb) {
     val hasActiveTransfers = transfers.any {
         it.status == TransferStatus.QUEUED || it.status == TransferStatus.RUNNING || it.status == TransferStatus.VERIFYING
     }
-    LaunchedEffect(hasActiveTransfers) {
-        while (isActive && hasActiveTransfers) {
-            transfers = db.listTransferJobs()
-            delay(1000L)
+    LaunchedEffect(hasActiveTransfers, tab) {
+        while (isActive && (hasActiveTransfers || tab == MuxyTab.TRANSFERS)) {
+            transfers = MuxyTransferService.listMergedTransfers(db)
+            delay(500L)
         }
     }
 
@@ -950,9 +950,12 @@ private fun TransfersView(
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(transfers, key = { it.id }) { job ->
+            val isUpload = job.direction == "upload"
             val pct = if (job.totalBytes > 0L) (job.downloadedBytes.toFloat() / job.totalBytes.toFloat()).coerceIn(0f, 1f) else if (job.status == TransferStatus.COMPLETED) 1f else 0f
             val isActive = job.status == TransferStatus.QUEUED || job.status == TransferStatus.RUNNING || job.status == TransferStatus.VERIFYING
-            val canResume = job.status == TransferStatus.PAUSED || job.status == TransferStatus.FAILED
+            val canResume = !isUpload && (job.status == TransferStatus.PAUSED || job.status == TransferStatus.FAILED)
+            val statusLabel = if (isUpload) "UPLOADING · ${job.status.wire.uppercase()}" else job.status.wire.uppercase()
+            val peerLabel = if (isUpload) "To ${job.peerName}" else "From ${job.peerName}"
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -965,13 +968,14 @@ private fun TransfersView(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(job.title, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${job.status.wire.uppercase()} · ${job.concurrency}x · ${MuxyTitleCleaner.formatBytes(job.downloadedBytes)} / ${MuxyTitleCleaner.formatBytes(job.totalBytes)}",
-                            color = MutedMeta,
+                            "$statusLabel · $peerLabel · ${job.concurrency}x · ${MuxyTitleCleaner.formatBytes(job.downloadedBytes)} / ${MuxyTitleCleaner.formatBytes(job.totalBytes)}",
+                            color = if (isUpload) Color(0xFF7DD3FC) else MutedMeta,
                             fontSize = 11.sp
                         )
                         if (job.status == TransferStatus.RUNNING) {
+                            val chunksPart = if (!isUpload && job.totalChunks > 0) " · ${job.completedChunks}/${job.totalChunks} chunks" else ""
                             Text(
-                                "${MuxyTransferHelpers.formatSpeed(job.speedBps)} · ETA ${MuxyTransferHelpers.formatEta(job.etaSeconds)} · ${job.completedChunks}/${job.totalChunks} chunks",
+                                "${MuxyTransferHelpers.formatSpeed(job.speedBps)} · ETA ${MuxyTransferHelpers.formatEta(job.etaSeconds)}$chunksPart",
                                 color = OnlineGreen,
                                 fontSize = 11.sp
                             )
@@ -983,32 +987,34 @@ private fun TransfersView(
                 }
                 LinearProgressIndicator(
                     progress = { pct },
-                    color = if (job.status == TransferStatus.COMPLETED) OnlineGreen else Ice,
+                    color = if (job.status == TransferStatus.COMPLETED) OnlineGreen else if (isUpload) Color(0xFF38BDF8) else Ice,
                     trackColor = Obsidian,
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isActive) {
-                        OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
-                            Text("Pause", color = Ice, fontSize = 11.sp)
+                if (!isUpload) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (isActive) {
+                            OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
+                                Text("Pause", color = Ice, fontSize = 11.sp)
+                            }
                         }
-                    }
-                    if (canResume) {
-                        Button(
-                            onClick = { onResume(job.id) },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
-                        ) {
-                            Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        if (canResume) {
+                            Button(
+                                onClick = { onResume(job.id) },
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
+                            ) {
+                                Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                    }
-                    if (isActive || canResume) {
-                        TextButton(onClick = { onCancel(job.id) }) {
-                            Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
-                        }
-                    } else {
-                        TextButton(onClick = { onRemove(job.id) }) {
-                            Text("Remove", color = MutedMeta, fontSize = 11.sp)
+                        if (isActive || canResume) {
+                            TextButton(onClick = { onCancel(job.id) }) {
+                                Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                            }
+                        } else {
+                            TextButton(onClick = { onRemove(job.id) }) {
+                                Text("Remove", color = MutedMeta, fontSize = 11.sp)
+                            }
                         }
                     }
                 }

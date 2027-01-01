@@ -38,7 +38,7 @@ object MuxyTransferHelpers {
             host.startsWith("127.") ||
             host == "localhost" ||
             isRfc1918172(host)
-        return if (isLan) 2 else 6
+        return if (isLan) 2 else 4
     }
 
     private fun isRfc1918172(host: String): Boolean {

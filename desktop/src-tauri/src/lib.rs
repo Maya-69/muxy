@@ -342,7 +342,7 @@ fn get_local_stream_token(core: State<'_, ManagedCore>) -> String {
 
 #[tauri::command]
 fn list_transfers(core: State<'_, ManagedCore>) -> Result<Vec<TransferJob>, String> {
-    core.db.list_transfer_jobs().map_err(|e| e.to_string())
+    core.transfers.list_all_transfers(&core.db)
 }
 
 #[tauri::command]
@@ -406,8 +406,8 @@ fn remove_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), S
         .map_err(|e| e.to_string())
 }
 
-async fn start_peer_server(db: Arc<Database>, port: u16) {
-    let state = AppState { db, port };
+async fn start_peer_server(db: Arc<Database>, port: u16, transfers: Arc<TransferManager>) {
+    let state = AppState { db, port, transfers };
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
         let _ = axum::serve(listener, build_router(state)).await;
@@ -445,11 +445,11 @@ pub fn run() {
             app.manage(ManagedCore {
                 db: db.clone(),
                 port,
-                transfers,
+                transfers: transfers.clone(),
             });
 
             eprintln!("[muxy] spawning peer server on 0.0.0.0:{port}");
-            tauri::async_runtime::spawn(start_peer_server(db.clone(), port));
+            tauri::async_runtime::spawn(start_peer_server(db.clone(), port, transfers));
             tauri::async_runtime::spawn(start_heartbeat_loop(db, port));
 
             // System tray so background transfers and peer hosting keep running when minimized

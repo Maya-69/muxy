@@ -10,13 +10,16 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 class MuxyHostService : Service() {
 
@@ -77,10 +80,63 @@ class MuxyHostService : Service() {
     companion object {
         private const val CHANNEL_ID = "muxy_host"
         private const val NOTIF_ID = 4782
+        private const val UPLOAD_TTL_MS = 15_000L
         @Volatile
         var isRunning: Boolean = false
         @Volatile
         var lastError: String? = null
+        private val activeUploads = ConcurrentHashMap<String, TransferJob>()
+
+        fun recordUpload(peerId: String, peerName: String, body: JSONObject) {
+            val transferId = body.optString("transferId", "").ifBlank { return }
+            val key = "$peerId::$transferId"
+            val status = TransferStatus.fromWire(body.optString("status", "running"))
+            if (status == TransferStatus.CANCELLED) {
+                activeUploads.remove(key)
+                return
+            }
+            val now = System.currentTimeMillis()
+            val total = body.optLong("totalBytes", 0L).coerceAtLeast(0L)
+            val transferred = body.optLong("transferredBytes", 0L).coerceIn(0L, total.coerceAtLeast(0L))
+            activeUploads[key] = TransferJob(
+                id = "up-$transferId",
+                itemId = body.optString("itemId", ""),
+                canonicalKey = "",
+                peerId = peerId,
+                peerName = peerName,
+                fileName = body.optString("fileName", ""),
+                title = body.optString("title", "Transfer"),
+                category = FolderCategory.PERSONAL,
+                destPath = "",
+                partPath = "",
+                totalBytes = total,
+                chunkSize = MuxyTransferHelpers.DEFAULT_CHUNK_SIZE,
+                totalChunks = 0,
+                completedChunks = 0,
+                downloadedBytes = transferred,
+                speedBps = body.optLong("speedBps", 0L).coerceAtLeast(0L),
+                etaSeconds = if (body.has("etaSeconds") && !body.isNull("etaSeconds")) body.optLong("etaSeconds") else null,
+                status = status,
+                error = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+                concurrency = body.optInt("concurrency", 1).coerceAtLeast(1),
+                direction = "upload"
+            )
+        }
+
+        fun listActiveUploads(): List<TransferJob> {
+            val now = System.currentTimeMillis()
+            activeUploads.entries.removeIf { (_, job) ->
+                val age = now - job.updatedAtMs
+                when (job.status) {
+                    TransferStatus.COMPLETED -> age > 30_000L
+                    TransferStatus.PAUSED, TransferStatus.FAILED -> age > 120_000L
+                    else -> age > UPLOAD_TTL_MS
+                }
+            }
+            return activeUploads.values.sortedByDescending { it.updatedAtMs }
+        }
 
         fun startSafely(context: Context): Boolean = try {
             val intent = Intent(context, MuxyHostService::class.java)
@@ -98,8 +154,11 @@ class MuxyHostService : Service() {
     }
 }
 
-private class LimitedInputStream(source: InputStream, private var remaining: Long) :
-    FilterInputStream(source) {
+private class PfdLimitedInputStream(
+    private val pfd: ParcelFileDescriptor?,
+    source: InputStream,
+    private var remaining: Long
+) : FilterInputStream(source) {
     override fun read(): Int {
         if (remaining <= 0L) return -1
         val b = super.read()
@@ -113,6 +172,17 @@ private class LimitedInputStream(source: InputStream, private var remaining: Lon
         val n = super.read(buffer, offset, toRead)
         if (n > 0) remaining -= n.toLong()
         return n
+    }
+
+    override fun close() {
+        try {
+            super.close()
+        } finally {
+            try {
+                pfd?.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 }
 
@@ -309,6 +379,15 @@ private class EmbeddedMuxyServer(
                 )
             }
 
+            path == "/api/v1/transfers/report" && session.method == Method.POST -> {
+                val peer = authorized(session) ?: return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                val files = HashMap<String, String>()
+                session.parseBody(files)
+                val body = JSONObject(files["postData"] ?: "{}")
+                MuxyHostService.recordUpload(peer.id, peer.name, body)
+                newFixedLengthResponse(Response.Status.NO_CONTENT, "text/plain", "")
+            }
+
             path.startsWith("/api/v1/stream/") && session.method == Method.GET -> {
                 if (authorized(session, allowQueryToken = true) == null) {
                     return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
@@ -321,32 +400,52 @@ private class EmbeddedMuxyServer(
                 val totalLen = doc.length()
                 val mime = MuxyStreamHelpers.contentTypeForExt(item.container)
                 val rangeHeader = session.headers["range"]
-                val stream = context.contentResolver.openInputStream(doc.uri)
-                    ?: return err(Response.Status.NOT_FOUND, "PERMISSION_DENIED", "Cannot open file stream")
+
+                // Use ParcelFileDescriptor + FileChannel.position() for instant O(1) kernel seek on SAF!
+                val pfd = try {
+                    context.contentResolver.openFileDescriptor(doc.uri, "r")
+                } catch (_: Exception) {
+                    null
+                }
 
                 if (rangeHeader != null) {
                     val range = MuxyStreamHelpers.parseByteRange(rangeHeader, totalLen)
                     if (range == null) {
-                        stream.close()
+                        try { pfd?.close() } catch (_: Exception) {}
                         return err(Response.Status.RANGE_NOT_SATISFIABLE, "INVALID_RANGE", "Requested range out of bounds")
                     }
-                    var skipped = 0L
-                    while (skipped < range.start) {
-                        val s = stream.skip(range.start - skipped)
-                        if (s <= 0L) break
-                        skipped += s
+                    val input: InputStream = if (pfd != null) {
+                        val fis = FileInputStream(pfd.fileDescriptor)
+                        fis.channel.position(range.start)
+                        PfdLimitedInputStream(pfd, fis, range.length)
+                    } else {
+                        val stream = context.contentResolver.openInputStream(doc.uri)
+                            ?: return err(Response.Status.NOT_FOUND, "PERMISSION_DENIED", "Cannot open file stream")
+                        var skipped = 0L
+                        while (skipped < range.start) {
+                            val s = stream.skip(range.start - skipped)
+                            if (s <= 0L) break
+                            skipped += s
+                        }
+                        PfdLimitedInputStream(null, stream, range.length)
                     }
                     val resp = newFixedLengthResponse(
                         Response.Status.PARTIAL_CONTENT,
                         mime,
-                        LimitedInputStream(stream, range.length),
+                        input,
                         range.length
                     )
                     resp.addHeader("Accept-Ranges", "bytes")
                     resp.addHeader("Content-Range", "bytes ${range.start}-${range.end}/$totalLen")
                     resp
                 } else {
-                    val resp = newFixedLengthResponse(Response.Status.OK, mime, stream, totalLen)
+                    val input: InputStream = if (pfd != null) {
+                        PfdLimitedInputStream(pfd, FileInputStream(pfd.fileDescriptor), totalLen)
+                    } else {
+                        context.contentResolver.openInputStream(doc.uri)
+                            ?: return err(Response.Status.NOT_FOUND, "PERMISSION_DENIED", "Cannot open file stream")
+                    }
+                    val resp = newFixedLengthResponse(Response.Status.OK, mime, input, totalLen)
                     resp.addHeader("Accept-Ranges", "bytes")
                     resp
                 }

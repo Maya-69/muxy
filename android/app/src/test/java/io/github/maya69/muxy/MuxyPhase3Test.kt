@@ -40,8 +40,8 @@ class MuxyPhase3Test {
     fun adaptiveConcurrencyMatchesSpec() {
         assertEquals(2, MuxyTransferHelpers.adaptiveConcurrency("192.168.1.44:47820"))
         assertEquals(2, MuxyTransferHelpers.adaptiveConcurrency("10.0.0.5:47820"))
-        assertEquals(6, MuxyTransferHelpers.adaptiveConcurrency("100.100.56.1:47820"))
-        assertEquals(6, MuxyTransferHelpers.adaptiveConcurrency("172.32.0.1:47820"))
+        assertEquals(4, MuxyTransferHelpers.adaptiveConcurrency("100.64.0.1:47820"))
+        assertEquals(4, MuxyTransferHelpers.adaptiveConcurrency("172.32.0.1:47820"))
     }
 
     @Test

@@ -19,8 +19,8 @@ class MuxyDefaultsTest {
 
     @Test
     fun normalizesPeerUrls() {
-        assertEquals("http://100.100.56.1:47820", MuxyPeerClient.normalizeBaseUrl("100.100.56.1"))
-        assertEquals("http://100.100.56.1:9000", MuxyPeerClient.normalizeBaseUrl("100.100.56.1:9000"))
+        assertEquals("http://100.64.0.1:47820", MuxyPeerClient.normalizeBaseUrl("100.64.0.1"))
+        assertEquals("http://100.64.0.1:9000", MuxyPeerClient.normalizeBaseUrl("100.64.0.1:9000"))
         assertEquals("https://muxy.example.com", MuxyPeerClient.normalizeBaseUrl("https://muxy.example.com/"))
     }
 

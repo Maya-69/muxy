@@ -897,6 +897,22 @@ impl Database {
         Ok(())
     }
 
+    pub fn mark_transfer_progress_only(
+        &self,
+        job_id: &str,
+        completed_chunks: usize,
+        downloaded_bytes: u64,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transfer_jobs
+             SET completed_chunks=?1, downloaded_bytes=?2, speed_bps=0, eta_seconds=NULL, updated_at_ms=?3
+             WHERE id=?4",
+            params![completed_chunks as i64, downloaded_bytes as i64, now_ms(), job_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_transfer_status(
         &self,
         job_id: &str,
@@ -1019,6 +1035,7 @@ fn row_to_transfer_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransferJob> {
         updated_at_ms: r.get(20)?,
         concurrency: r.get::<_, i64>(21)?.max(1) as usize,
         expected_fast_hash: r.get(22)?,
+        direction: "download".into(),
     })
 }
 
@@ -1127,24 +1144,24 @@ mod tests {
     fn recent_inbound_heartbeat_prevents_false_offline_flap() {
         let db = Database::open_in_memory().unwrap();
         let peer = DeviceInfo {
-            id: "vivo".into(),
-            name: "vivo I2304".into(),
+            id: "peer-mobile".into(),
+            name: "Mobile Peer".into(),
             platform: Platform::Android,
             online: true,
             last_seen_ms: now_ms(),
-            addresses: vec!["100.88.208.60:47820".into()],
+            addresses: vec!["100.64.0.2:47820".into()],
             can_host: false,
             version: "0.1.0-alpha.1".into(),
         };
-        db.upsert_peer(&peer, "tok-v").unwrap();
+        db.upsert_peer(&peer, "tok-m").unwrap();
 
         // Outgoing probe fails, but inbound heartbeat arrived moments ago -> stays Online
-        assert!(!db.mark_peer_offline_if_stale("vivo").unwrap());
-        assert!(db.find_peer_by_id("vivo").unwrap().unwrap().info.online);
+        assert!(!db.mark_peer_offline_if_stale("peer-mobile").unwrap());
+        assert!(db.find_peer_by_id("peer-mobile").unwrap().unwrap().info.online);
 
         // Once last_seen_ms is older than TTL -> transitions cleanly to Offline
-        db.set_peer_status("vivo", true, Some(now_ms() - crate::models::PEER_ONLINE_TTL_MS - 1_000)).unwrap();
-        assert!(db.mark_peer_offline_if_stale("vivo").unwrap());
-        assert!(!db.find_peer_by_id("vivo").unwrap().unwrap().info.online);
+        db.set_peer_status("peer-mobile", true, Some(now_ms() - crate::models::PEER_ONLINE_TTL_MS - 1_000)).unwrap();
+        assert!(db.mark_peer_offline_if_stale("peer-mobile").unwrap());
+        assert!(!db.find_peer_by_id("peer-mobile").unwrap().unwrap().info.online);
     }
 }

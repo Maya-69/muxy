@@ -125,7 +125,8 @@ data class TransferJob(
     val error: String?,
     val createdAtMs: Long,
     val updatedAtMs: Long,
-    val concurrency: Int
+    val concurrency: Int,
+    val direction: String = "download"
 )
 
 object MuxyTitleCleaner {
