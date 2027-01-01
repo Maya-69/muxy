@@ -595,6 +595,19 @@ fn index_downloaded_file(
         fast_hash,
         container,
         updated_at_ms: now_ms(),
+        year: None,
+        season: None,
+        episode: None,
+        tmdb_id: None,
+        anilist_id: None,
+        rating: None,
+        overview: None,
+        genres: Vec::new(),
+        poster_url: None,
+        backdrop_url: None,
+        thumbnail_url: None,
+        match_source: None,
+        metadata_locked: false,
     };
     db.apply_scan_changes(&identity.device_id, &[item], &[])
         .map_err(|e| e.to_string())

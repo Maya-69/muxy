@@ -1,6 +1,6 @@
 use crate::models::{
     is_peer_fresh, now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity,
-    MediaItem, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob,
+    MediaItem, MediaMetadata, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob,
     TransferProgressReport, TransferStatus, WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -122,6 +122,28 @@ impl Database {
                 PRIMARY KEY (job_id, chunk_index),
                 FOREIGN KEY (job_id) REFERENCES transfer_jobs(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS media_metadata (
+                item_id TEXT PRIMARY KEY,
+                display_title TEXT,
+                tmdb_id INTEGER,
+                anilist_id INTEGER,
+                year INTEGER,
+                season INTEGER,
+                episode INTEGER,
+                rating REAL,
+                overview TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                poster_file TEXT,
+                backdrop_file TEXT,
+                thumb_file TEXT,
+                poster_url TEXT,
+                backdrop_url TEXT,
+                thumb_url TEXT,
+                match_source TEXT NOT NULL DEFAULT 'parsed',
+                locked INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -142,6 +164,29 @@ impl Database {
         let _ = conn.execute(
             "ALTER TABLE transfer_jobs ADD COLUMN aria2_gid TEXT",
             [],
+        );
+        let _ = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS media_metadata (
+                item_id TEXT PRIMARY KEY,
+                display_title TEXT,
+                tmdb_id INTEGER,
+                anilist_id INTEGER,
+                year INTEGER,
+                season INTEGER,
+                episode INTEGER,
+                rating REAL,
+                overview TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                poster_file TEXT,
+                backdrop_file TEXT,
+                thumb_file TEXT,
+                poster_url TEXT,
+                backdrop_url TEXT,
+                thumb_url TEXT,
+                match_source TEXT NOT NULL DEFAULT 'parsed',
+                locked INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );",
         );
     }
 
@@ -225,6 +270,12 @@ impl Database {
             download_dir: get("download_dir", &default_download_dir()),
             port,
         }
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| r.get(0))
+            .ok()
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -366,31 +417,77 @@ impl Database {
     pub fn local_catalog_delta(&self, owner_device_id: &str, since_ms: i64) -> rusqlite::Result<CatalogDelta> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, canonical_key, folder_id, relative_path, title, category,
-                    size_bytes, mtime_ms, fast_hash, container, updated_at_ms, deleted
-             FROM items WHERE owner_device_id=?1 AND updated_at_ms>?2 ORDER BY updated_at_ms ASC",
+            "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms, i.deleted,
+                    m.display_title, m.tmdb_id, m.anilist_id, m.year, m.season, m.episode,
+                    m.rating, m.overview, m.genres_json, m.poster_file, m.backdrop_file,
+                    m.thumb_file, m.match_source, m.locked, m.updated_at_ms
+             FROM items i
+             LEFT JOIN media_metadata m ON m.item_id = i.id
+             WHERE i.owner_device_id=?1 AND (i.updated_at_ms>?2 OR COALESCE(m.updated_at_ms, 0)>?2)
+             ORDER BY MAX(i.updated_at_ms, COALESCE(m.updated_at_ms, 0)) ASC",
         )?;
         let mut items = Vec::new();
         let mut deleted_ids = Vec::new();
         let mut max_ts = since_ms;
 
         let rows = stmt.query_map(params![owner_device_id, since_ms], |r| {
+            let id: String = r.get(0)?;
             let cat: String = r.get(5)?;
-            let updated_at_ms: i64 = r.get(10)?;
+            let item_updated_at_ms: i64 = r.get(10)?;
             let deleted: i64 = r.get(11)?;
+            let raw_title: String = r.get(4)?;
+            let display_title: Option<String> = r.get(12)?;
+            let tmdb_id: Option<i64> = r.get(13)?;
+            let anilist_id: Option<i64> = r.get(14)?;
+            let year: Option<i32> = r.get(15)?;
+            let season: Option<i32> = r.get(16)?;
+            let episode: Option<i32> = r.get(17)?;
+            let rating: Option<f64> = r.get(18)?;
+            let overview: Option<String> = r.get(19)?;
+            let genres_json: Option<String> = r.get(20)?;
+            let poster_file: Option<String> = r.get(21)?;
+            let backdrop_file: Option<String> = r.get(22)?;
+            let thumb_file: Option<String> = r.get(23)?;
+            let match_source: Option<String> = r.get(24)?;
+            let locked: Option<i64> = r.get(25)?;
+            let meta_updated_at_ms: Option<i64> = r.get(26)?;
+
+            let effective_ts = item_updated_at_ms.max(meta_updated_at_ms.unwrap_or(0));
+            let genres: Vec<String> = genres_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            let poster_url = poster_file.map(|_| format!("/api/v1/artwork/{id}?kind=poster"));
+            let backdrop_url = backdrop_file.map(|_| format!("/api/v1/artwork/{id}?kind=backdrop"));
+            let thumbnail_url = thumb_file.map(|_| format!("/api/v1/artwork/{id}?kind=thumb"));
+
             Ok((
                 MediaItem {
-                    id: r.get(0)?,
+                    id,
                     canonical_key: r.get(1)?,
                     folder_id: r.get(2)?,
                     relative_path: r.get(3)?,
-                    title: r.get(4)?,
+                    title: display_title.filter(|s| !s.trim().is_empty()).unwrap_or(raw_title),
                     category: FolderCategory::from_str_lossy(&cat),
                     size_bytes: r.get(6)?,
                     mtime_ms: r.get(7)?,
                     fast_hash: r.get(8)?,
                     container: r.get(9)?,
-                    updated_at_ms,
+                    updated_at_ms: effective_ts,
+                    year,
+                    season,
+                    episode,
+                    tmdb_id,
+                    anilist_id,
+                    rating,
+                    overview,
+                    genres,
+                    poster_url,
+                    backdrop_url,
+                    thumbnail_url,
+                    match_source,
+                    metadata_locked: locked.unwrap_or(0) != 0,
                 },
                 deleted != 0,
             ))
@@ -414,21 +511,27 @@ impl Database {
     }
 
     pub fn merged_catalog(&self, local_id: &LocalIdentity) -> rusqlite::Result<Vec<CatalogEntry>> {
+        let local_tok = self.local_stream_token();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
                     i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
                     i.owner_device_id,
-                    p.name, p.platform, p.online, p.last_seen_ms,
-                    w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id
+                    p.name, p.platform, p.online, p.last_seen_ms, p.addresses_json, p.auth_token,
+                    w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id,
+                    m.display_title, m.tmdb_id, m.anilist_id, m.year, m.season, m.episode,
+                    m.rating, m.overview, m.genres_json, m.poster_file, m.backdrop_file,
+                    m.thumb_file, m.poster_url, m.backdrop_url, m.thumb_url, m.match_source, m.locked
              FROM items i
              LEFT JOIN peers p ON p.id = i.owner_device_id
              LEFT JOIN watch_progress w ON w.canonical_key = i.canonical_key
+             LEFT JOIN media_metadata m ON m.item_id = i.id
              WHERE i.deleted = 0
-             ORDER BY i.title COLLATE NOCASE ASC",
+             ORDER BY COALESCE(m.display_title, i.title) COLLATE NOCASE ASC",
         )?;
         let now = now_ms();
         let rows = stmt.query_map([], |r| {
+            let item_id: String = r.get(0)?;
             let cat: String = r.get(5)?;
             let owner_id: String = r.get(11)?;
             let is_local = owner_id == local_id.device_id;
@@ -436,30 +539,92 @@ impl Database {
             let p_plat: Option<String> = r.get(13)?;
             let p_online: Option<i64> = r.get(14)?;
             let p_seen: Option<i64> = r.get(15)?;
+            let p_addrs_json: Option<String> = r.get(16)?;
+            let p_token: Option<String> = r.get(17)?;
             let canonical_key: String = r.get(1)?;
-            let prog_pos: Option<i64> = r.get(16)?;
+            let prog_pos: Option<i64> = r.get(18)?;
             let progress = prog_pos.map(|position_ms| WatchProgress {
                 canonical_key: canonical_key.clone(),
                 position_ms,
-                duration_ms: r.get(17).unwrap_or(0),
-                watched: r.get::<_, i64>(18).unwrap_or(0) != 0,
-                updated_at_ms: r.get(19).unwrap_or(0),
-                updated_by_device_id: r.get(20).unwrap_or_default(),
+                duration_ms: r.get(19).unwrap_or(0),
+                watched: r.get::<_, i64>(20).unwrap_or(0) != 0,
+                updated_at_ms: r.get(21).unwrap_or(0),
+                updated_by_device_id: r.get(22).unwrap_or_default(),
             });
+
+            let raw_title: String = r.get(4)?;
+            let display_title: Option<String> = r.get(23)?;
+            let tmdb_id: Option<i64> = r.get(24)?;
+            let anilist_id: Option<i64> = r.get(25)?;
+            let year: Option<i32> = r.get(26)?;
+            let season: Option<i32> = r.get(27)?;
+            let episode: Option<i32> = r.get(28)?;
+            let rating: Option<f64> = r.get(29)?;
+            let overview: Option<String> = r.get(30)?;
+            let genres_json: Option<String> = r.get(31)?;
+            let poster_file: Option<String> = r.get(32)?;
+            let backdrop_file: Option<String> = r.get(33)?;
+            let thumb_file: Option<String> = r.get(34)?;
+            let remote_poster_url: Option<String> = r.get(35)?;
+            let remote_backdrop_url: Option<String> = r.get(36)?;
+            let remote_thumb_url: Option<String> = r.get(37)?;
+            let match_source: Option<String> = r.get(38)?;
+            let locked: Option<i64> = r.get(39)?;
+
+            let genres: Vec<String> = genres_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+
+            let peer_addrs: Vec<String> = p_addrs_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            let first_peer_addr = peer_addrs.first().map(String::as_str);
+
+            let resolve_art = |local_file: Option<String>, remote_url: Option<String>, kind: &str| -> Option<String> {
+                if is_local {
+                    local_file.map(|_| {
+                        format!(
+                            "http://127.0.0.1:{}/api/v1/artwork/{}?kind={}&token={}",
+                            local_id.port, item_id, kind, local_tok
+                        )
+                    })
+                } else {
+                    resolve_peer_artwork_url(remote_url, first_peer_addr, p_token.as_deref())
+                }
+            };
+
+            let poster_url = resolve_art(poster_file, remote_poster_url, "poster");
+            let backdrop_url = resolve_art(backdrop_file, remote_backdrop_url, "backdrop");
+            let thumbnail_url = resolve_art(thumb_file, remote_thumb_url, "thumb");
 
             Ok(CatalogEntry {
                 item: MediaItem {
-                    id: r.get(0)?,
+                    id: item_id,
                     canonical_key,
                     folder_id: r.get(2)?,
                     relative_path: r.get(3)?,
-                    title: r.get(4)?,
+                    title: display_title.filter(|s| !s.trim().is_empty()).unwrap_or(raw_title),
                     category: FolderCategory::from_str_lossy(&cat),
                     size_bytes: r.get(6)?,
                     mtime_ms: r.get(7)?,
                     fast_hash: r.get(8)?,
                     container: r.get(9)?,
                     updated_at_ms: r.get(10)?,
+                    year,
+                    season,
+                    episode,
+                    tmdb_id,
+                    anilist_id,
+                    rating,
+                    overview,
+                    genres,
+                    poster_url,
+                    backdrop_url,
+                    thumbnail_url,
+                    match_source,
+                    metadata_locked: locked.unwrap_or(0) != 0,
                 },
                 device_id: owner_id,
                 device_name: if is_local {
@@ -688,6 +853,19 @@ impl Database {
                         fast_hash: r.get(8)?,
                         container: r.get(9)?,
                         updated_at_ms: r.get(10)?,
+                        year: None,
+                        season: None,
+                        episode: None,
+                        tmdb_id: None,
+                        anilist_id: None,
+                        rating: None,
+                        overview: None,
+                        genres: Vec::new(),
+                        poster_url: None,
+                        backdrop_url: None,
+                        thumbnail_url: None,
+                        match_source: None,
+                        metadata_locked: false,
                     },
                     r.get::<_, String>(11)?,
                 ))
@@ -1105,9 +1283,239 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_media_metadata(&self, m: &MediaMetadata) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let genres_json = serde_json::to_string(&m.genres).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO media_metadata (
+                item_id, display_title, tmdb_id, anilist_id, year, season, episode, rating,
+                overview, genres_json, poster_file, backdrop_file, thumb_file,
+                poster_url, backdrop_url, thumb_url, match_source, locked, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19
+             )
+             ON CONFLICT(item_id) DO UPDATE SET
+                display_title=excluded.display_title,
+                tmdb_id=excluded.tmdb_id,
+                anilist_id=excluded.anilist_id,
+                year=excluded.year,
+                season=excluded.season,
+                episode=excluded.episode,
+                rating=excluded.rating,
+                overview=excluded.overview,
+                genres_json=excluded.genres_json,
+                poster_file=COALESCE(excluded.poster_file, media_metadata.poster_file),
+                backdrop_file=COALESCE(excluded.backdrop_file, media_metadata.backdrop_file),
+                thumb_file=COALESCE(excluded.thumb_file, media_metadata.thumb_file),
+                poster_url=excluded.poster_url,
+                backdrop_url=excluded.backdrop_url,
+                thumb_url=excluded.thumb_url,
+                match_source=excluded.match_source,
+                locked=excluded.locked,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                m.item_id,
+                m.display_title,
+                m.tmdb_id,
+                m.anilist_id,
+                m.year,
+                m.season,
+                m.episode,
+                m.rating,
+                m.overview,
+                genres_json,
+                m.poster_file,
+                m.backdrop_file,
+                m.thumb_file,
+                m.poster_url,
+                m.backdrop_url,
+                m.thumb_url,
+                m.match_source,
+                if m.locked { 1 } else { 0 },
+                m.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_media_metadata(&self, item_id: &str) -> rusqlite::Result<Option<MediaMetadata>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT item_id, display_title, tmdb_id, anilist_id, year, season, episode, rating,
+                    overview, genres_json, poster_file, backdrop_file, thumb_file,
+                    poster_url, backdrop_url, thumb_url, match_source, locked, updated_at_ms
+             FROM media_metadata WHERE item_id=?1",
+            params![item_id],
+            |r| {
+                let genres_json: String = r.get(9)?;
+                Ok(MediaMetadata {
+                    item_id: r.get(0)?,
+                    display_title: r.get(1)?,
+                    tmdb_id: r.get(2)?,
+                    anilist_id: r.get(3)?,
+                    year: r.get(4)?,
+                    season: r.get(5)?,
+                    episode: r.get(6)?,
+                    rating: r.get(7)?,
+                    overview: r.get(8)?,
+                    genres: serde_json::from_str(&genres_json).unwrap_or_default(),
+                    poster_file: r.get(10)?,
+                    backdrop_file: r.get(11)?,
+                    thumb_file: r.get(12)?,
+                    poster_url: r.get(13)?,
+                    backdrop_url: r.get(14)?,
+                    thumb_url: r.get(15)?,
+                    match_source: r.get(16)?,
+                    locked: r.get::<_, i64>(17)? != 0,
+                    updated_at_ms: r.get(18)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn clear_media_metadata(&self, item_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM media_metadata WHERE item_id=?1", params![item_id])?;
+        Ok(())
+    }
+
+    pub fn list_local_items_for_enrich(&self, local_device_id: &str) -> rusqlite::Result<Vec<(MediaItem, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms, f.path
+             FROM items i
+             INNER JOIN folders f ON f.id = i.folder_id
+             WHERE i.owner_device_id=?1 AND i.deleted=0
+             ORDER BY i.title COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map(params![local_device_id], |r| {
+            let cat: String = r.get(5)?;
+            Ok((
+                MediaItem {
+                    id: r.get(0)?,
+                    canonical_key: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    title: r.get(4)?,
+                    category: FolderCategory::from_str_lossy(&cat),
+                    size_bytes: r.get(6)?,
+                    mtime_ms: r.get(7)?,
+                    fast_hash: r.get(8)?,
+                    container: r.get(9)?,
+                    updated_at_ms: r.get(10)?,
+                    year: None,
+                    season: None,
+                    episode: None,
+                    tmdb_id: None,
+                    anilist_id: None,
+                    rating: None,
+                    overview: None,
+                    genres: Vec::new(),
+                    poster_url: None,
+                    backdrop_url: None,
+                    thumbnail_url: None,
+                    match_source: None,
+                    metadata_locked: false,
+                },
+                r.get::<_, String>(11)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    pub fn upsert_remote_metadata_from_items(&self, items: &[MediaItem]) -> rusqlite::Result<()> {
+        for item in items {
+            let has_any = item.tmdb_id.is_some()
+                || item.anilist_id.is_some()
+                || item.year.is_some()
+                || item.rating.is_some()
+                || item.overview.is_some()
+                || !item.genres.is_empty()
+                || item.poster_url.is_some()
+                || item.backdrop_url.is_some()
+                || item.thumbnail_url.is_some();
+            if !has_any {
+                continue;
+            }
+            if let Ok(Some(existing)) = self.get_media_metadata(&item.id) {
+                if existing.locked {
+                    continue;
+                }
+            }
+            let meta = MediaMetadata {
+                item_id: item.id.clone(),
+                display_title: Some(item.title.clone()),
+                tmdb_id: item.tmdb_id,
+                anilist_id: item.anilist_id,
+                year: item.year,
+                season: item.season,
+                episode: item.episode,
+                rating: item.rating,
+                overview: item.overview.clone(),
+                genres: item.genres.clone(),
+                poster_file: None,
+                backdrop_file: None,
+                thumb_file: None,
+                poster_url: item.poster_url.clone(),
+                backdrop_url: item.backdrop_url.clone(),
+                thumb_url: item.thumbnail_url.clone(),
+                match_source: item.match_source.clone().unwrap_or_else(|| "peer".into()),
+                locked: item.metadata_locked,
+                updated_at_ms: item.updated_at_ms,
+            };
+            self.upsert_media_metadata(&meta)?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve_artwork_file(&self, item_id: &str, kind: &str) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let col = match kind {
+            "backdrop" => "backdrop_file",
+            "thumb" | "thumbnail" => "thumb_file",
+            _ => "poster_file",
+        };
+        let sql = format!("SELECT {col} FROM media_metadata WHERE item_id=?1");
+        conn.query_row(&sql, params![item_id], |r| r.get::<_, Option<String>>(0))
+            .optional()
+            .map(|o| o.flatten())
+    }
+
     #[allow(dead_code)]
     pub fn default_port() -> u16 {
         DEFAULT_PORT
+    }
+}
+
+pub fn resolve_peer_artwork_url(
+    raw_url: Option<String>,
+    peer_addr: Option<&str>,
+    peer_token: Option<&str>,
+) -> Option<String> {
+    let url = raw_url?.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(url);
+    }
+    let addr = peer_addr?.trim().trim_end_matches('/');
+    let base = if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.to_string()
+    } else if addr.contains(':') {
+        format!("http://{addr}")
+    } else {
+        format!("http://{addr}:{DEFAULT_PORT}")
+    };
+    let path = if url.starts_with('/') { url } else { format!("/{url}") };
+    let sep = if path.contains('?') { '&' } else { '?' };
+    match peer_token.filter(|t| !t.is_empty()) {
+        Some(tok) => Some(format!("{base}{path}{sep}token={tok}")),
+        None => Some(format!("{base}{path}")),
     }
 }
 
@@ -1207,6 +1615,19 @@ mod tests {
             fast_hash: "abc".into(),
             container: Some("mkv".into()),
             updated_at_ms: now_ms(),
+            year: None,
+            season: None,
+            episode: None,
+            tmdb_id: None,
+            anilist_id: None,
+            rating: None,
+            overview: None,
+            genres: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            thumbnail_url: None,
+            match_source: None,
+            metadata_locked: false,
         };
         db.apply_scan_changes(&peer.id, &[item], &[]).unwrap();
 
@@ -1278,5 +1699,78 @@ mod tests {
         db.set_peer_status("peer-mobile", true, Some(now_ms() - crate::models::PEER_ONLINE_TTL_MS - 1_000)).unwrap();
         assert!(db.mark_peer_offline_if_stale("peer-mobile").unwrap());
         assert!(!db.find_peer_by_id("peer-mobile").unwrap().unwrap().info.online);
+    }
+
+    #[test]
+    fn media_metadata_persists_and_respects_manual_lock() {
+        let db = Database::open_in_memory().unwrap();
+        let local = db.get_identity(DEFAULT_PORT);
+        let folder = db.add_folder("Movies", "C:/Media", FolderCategory::Movies).unwrap();
+        let item = MediaItem {
+            id: "m-1".into(),
+            canonical_key: "hash:m1".into(),
+            folder_id: folder.id,
+            relative_path: "Dune.2024.mkv".into(),
+            title: "Dune 2024".into(),
+            category: FolderCategory::Movies,
+            size_bytes: 4000,
+            mtime_ms: 100,
+            fast_hash: "m1".into(),
+            container: Some("mkv".into()),
+            updated_at_ms: now_ms(),
+            year: Some(2024),
+            season: None,
+            episode: None,
+            tmdb_id: None,
+            anilist_id: None,
+            rating: None,
+            overview: None,
+            genres: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            thumbnail_url: None,
+            match_source: None,
+            metadata_locked: false,
+        };
+        db.apply_scan_changes(&local.device_id, &[item], &[]).unwrap();
+
+        let meta = MediaMetadata {
+            item_id: "m-1".into(),
+            display_title: Some("Dune: Part Two".into()),
+            tmdb_id: Some(693134),
+            anilist_id: None,
+            year: Some(2024),
+            season: None,
+            episode: None,
+            rating: Some(8.3),
+            overview: Some("Paul Atreides unites with the Fremen.".into()),
+            genres: vec!["Sci-Fi".into(), "Adventure".into()],
+            poster_file: Some("abc_poster.jpg".into()),
+            backdrop_file: Some("abc_backdrop.jpg".into()),
+            thumb_file: None,
+            poster_url: None,
+            backdrop_url: None,
+            thumb_url: None,
+            match_source: "tmdb".into(),
+            locked: true,
+            updated_at_ms: now_ms(),
+        };
+        db.upsert_media_metadata(&meta).unwrap();
+
+        let catalog = db.merged_catalog(&local).unwrap();
+        assert_eq!(catalog[0].item.title, "Dune: Part Two");
+        assert_eq!(catalog[0].item.tmdb_id, Some(693134));
+        assert_eq!(catalog[0].item.rating, Some(8.3));
+        assert!(catalog[0].item.metadata_locked);
+        assert!(catalog[0].item.poster_url.as_deref().unwrap().contains("/api/v1/artwork/m-1?kind=poster"));
+        assert_eq!(db.resolve_artwork_file("m-1", "backdrop").unwrap().as_deref(), Some("abc_backdrop.jpg"));
+
+        // Incoming remote update must not overwrite locked metadata
+        let mut remote_override = catalog[0].item.clone();
+        remote_override.title = "Wrong Match".into();
+        remote_override.tmdb_id = Some(999);
+        remote_override.metadata_locked = false;
+        db.upsert_remote_metadata_from_items(&[remote_override]).unwrap();
+        assert_eq!(db.get_media_metadata("m-1").unwrap().unwrap().tmdb_id, Some(693134));
     }
 }

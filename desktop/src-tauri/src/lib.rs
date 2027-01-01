@@ -1,8 +1,10 @@
 mod aria2;
 mod db;
 mod media;
+mod metadata;
 mod models;
 mod net;
+mod parser;
 mod scanner;
 mod server;
 mod transfer;
@@ -10,9 +12,9 @@ mod transfer;
 use db::Database;
 use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_external_player, safe_resolve_path};
 use models::{
-    now_ms, CatalogEntry, DeviceInfo, FolderCategory, NodeStatus, PairingSession, Platform,
-    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, TransferJob, WatchProgress,
-    DEFAULT_PORT, PROTOCOL_VERSION,
+    now_ms, CatalogEntry, DeviceInfo, EnrichReport, FolderCategory, MetadataCandidate,
+    MuxySettings, NodeStatus, PairingSession, Platform, PlaybackSource, ScanReport, SharedFolder,
+    SubtitleTrack, TransferJob, WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use net::{
     detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
@@ -33,6 +35,7 @@ pub struct ManagedCore {
     pub db: Arc<Database>,
     pub port: u16,
     pub transfers: Arc<TransferManager>,
+    pub app_data_dir: PathBuf,
 }
 
 fn db_file_path(app: &tauri::App) -> PathBuf {
@@ -48,9 +51,7 @@ fn get_node_status(core: State<'_, ManagedCore>) -> Result<NodeStatus, String> {
     let id = core.db.get_identity(core.port);
     let peers = core.db.list_peers().map_err(|e| e.to_string())?;
     let online_peer_count = peers.iter().filter(|p| p.info.online).count();
-    let tmdb_configured = std::env::var("TMDB_API_KEY")
-        .map(|v| !v.trim().is_empty() && v != "your_tmdb_api_key_here")
-        .unwrap_or(false);
+    let tmdb_configured = metadata::resolve_tmdb_api_key(&core.db).is_some();
 
     Ok(NodeStatus {
         app: "muxy".into(),
@@ -124,9 +125,108 @@ fn run_scan(db: &Database, port: u16) -> Result<ScanReport, String> {
 async fn scan_folders(core: State<'_, ManagedCore>) -> Result<ScanReport, String> {
     let db = core.db.clone();
     let port = core.port;
-    tauri::async_runtime::spawn_blocking(move || run_scan(&db, port))
+    let report = tauri::async_runtime::spawn_blocking(move || run_scan(&db, port))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+
+    // Kick off non-blocking metadata enrichment & personal video thumbnailing after scan
+    let bg_db = core.db.clone();
+    let bg_data_dir = core.app_data_dir.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = metadata::enrich_local_library(&bg_db, &bg_data_dir, port, false).await;
+    });
+    Ok(report)
+}
+
+#[tauri::command]
+fn get_settings(core: State<'_, ManagedCore>) -> Result<MuxySettings, String> {
+    let id = core.db.get_identity(core.port);
+    let stored = core
+        .db
+        .get_meta("tmdb_api_key")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let env_set = std::env::var("TMDB_API_KEY")
+        .map(|v| !v.trim().is_empty() && v != "your_tmdb_api_key_here")
+        .unwrap_or(false);
+    let resolved = metadata::resolve_tmdb_api_key(&core.db).is_some();
+    let tmdb_source = if stored {
+        "settings"
+    } else if env_set {
+        "env"
+    } else if resolved {
+        "env_local"
+    } else {
+        "none"
+    };
+
+    Ok(MuxySettings {
+        device_name: id.device_name,
+        download_dir: id.download_dir,
+        tmdb_configured: resolved,
+        tmdb_source: tmdb_source.into(),
+        ffmpeg_available: metadata::find_ffmpeg().is_some(),
+    })
+}
+
+#[tauri::command]
+fn set_tmdb_api_key(core: State<'_, ManagedCore>, api_key: String) -> Result<(), String> {
+    let trimmed = api_key.trim();
+    core.db
+        .set_meta("tmdb_api_key", trimmed)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enrich_metadata(
+    core: State<'_, ManagedCore>,
+    force: Option<bool>,
+) -> Result<EnrichReport, String> {
+    Ok(metadata::enrich_local_library(
+        &core.db,
+        &core.app_data_dir,
+        core.port,
+        force.unwrap_or(false),
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn search_metadata_matches(
+    core: State<'_, ManagedCore>,
+    query: String,
+    category: FolderCategory,
+    year: Option<i32>,
+) -> Result<Vec<MetadataCandidate>, String> {
+    metadata::search_candidates(&core.db, &query, category, year).await
+}
+
+#[tauri::command]
+async fn apply_metadata_match(
+    core: State<'_, ManagedCore>,
+    item_id: String,
+    candidate: MetadataCandidate,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> Result<(), String> {
+    metadata::apply_candidate(
+        &core.db,
+        &core.app_data_dir,
+        &item_id,
+        &candidate,
+        season,
+        episode,
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_metadata_match(core: State<'_, ManagedCore>, item_id: String) -> Result<(), String> {
+    core.db
+        .clear_media_metadata(&item_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -377,8 +477,12 @@ async fn remove_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result
     core.transfers.remove(&core.db, &job_id).await
 }
 
-async fn start_peer_server(db: Arc<Database>, port: u16) {
-    let state = AppState { db, port };
+async fn start_peer_server(db: Arc<Database>, port: u16, artwork_dir: PathBuf) {
+    let state = AppState {
+        db,
+        port,
+        artwork_dir,
+    };
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
         let _ = axum::serve(listener, build_router(state)).await;
@@ -425,14 +529,18 @@ pub fn run() {
             }
             let transfers = Arc::new(TransferManager::new(&app_data_dir));
 
+            let art_dir = metadata::artwork_dir(&app_data_dir);
+            let _ = std::fs::create_dir_all(&art_dir);
+
             app.manage(ManagedCore {
                 db: db.clone(),
                 port,
                 transfers: transfers.clone(),
+                app_data_dir: app_data_dir.clone(),
             });
 
             eprintln!("[muxy] spawning peer server on 0.0.0.0:{port}");
-            tauri::async_runtime::spawn(start_peer_server(db.clone(), port));
+            tauri::async_runtime::spawn(start_peer_server(db.clone(), port, art_dir));
             tauri::async_runtime::spawn(start_heartbeat_loop(db.clone(), port));
             tauri::async_runtime::spawn(start_transfer_poll_loop(db, transfers, port));
 
@@ -524,6 +632,12 @@ pub fn run() {
             resume_transfer,
             cancel_transfer,
             remove_transfer,
+            get_settings,
+            set_tmdb_api_key,
+            enrich_metadata,
+            search_metadata_matches,
+            apply_metadata_match,
+            clear_metadata_match,
         ])
         .run(tauri::generate_context!())
         .expect("error while running muxy");

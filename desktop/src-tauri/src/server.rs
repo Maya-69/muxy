@@ -8,6 +8,7 @@ use crate::models::{
     PairChallengeRequest, PairChallengeResponse, Platform, SharedFolder, TransferProgressReport,
     WatchProgress, PROTOCOL_VERSION,
 };
+use crate::metadata::detect_image_mime;
 use crate::net::local_addresses;
 use crate::transfer::build_manifest;
 use axum::body::Body;
@@ -19,6 +20,7 @@ use axum::{Json, Router};
 use rand::RngCore;
 use serde::Deserialize;
 use std::io::SeekFrom;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -28,6 +30,7 @@ use tower_http::cors::{Any, CorsLayer};
 pub struct AppState {
     pub db: Arc<Database>,
     pub port: u16,
+    pub artwork_dir: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,14 @@ struct CatalogQuery {
 struct AuthQuery {
     #[serde(default)]
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArtworkQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -549,6 +560,35 @@ async fn transfer_report_handler(
     StatusCode::NO_CONTENT.into_response()
 }
 
+async fn artwork_handler(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(query): Query<ArtworkQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_with_query(&state, &headers, query.token.as_deref()) {
+        return resp;
+    }
+    let kind = query.kind.as_deref().unwrap_or("poster");
+    let Some(file_name) = state.db.resolve_artwork_file(&item_id, kind).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Artwork not cached.", None);
+    };
+    // Prevent path traversal from DB filename
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return error_response(StatusCode::BAD_REQUEST, "INVALID_PATH", "Invalid artwork path.", None);
+    }
+    let full = state.artwork_dir.join(&file_name);
+    let Ok(bytes) = tokio::fs::read(&full).await else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Artwork file missing.", None);
+    };
+    let mime = detect_image_mime(&bytes);
+    let mut resp = Response::new(Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    resp
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -565,6 +605,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/heartbeat", post(heartbeat_handler))
         .route("/api/v1/folders", get(folders_handler))
         .route("/api/v1/catalog", get(catalog_handler))
+        .route("/api/v1/artwork/:item_id", get(artwork_handler))
         .route("/api/v1/stream/:item_id", get(stream_handler))
         .route("/api/v1/transfer/manifest/:item_id", get(transfer_manifest_handler))
         .route("/api/v1/transfers/report", post(transfer_report_handler))
@@ -605,8 +646,48 @@ mod tests {
             fast_hash: "vid1".into(),
             container: Some("mp4".into()),
             updated_at_ms: now_ms(),
+            year: None,
+            season: None,
+            episode: None,
+            tmdb_id: None,
+            anilist_id: None,
+            rating: None,
+            overview: None,
+            genres: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            thumbnail_url: None,
+            match_source: None,
+            metadata_locked: false,
         };
         db.apply_scan_changes(&id.device_id, &[item], &[]).unwrap();
+
+        let art_dir = dir.join("artwork");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let fake_jpg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
+        std::fs::write(art_dir.join("vid-1_thumb.jpg"), &fake_jpg).unwrap();
+        db.upsert_media_metadata(&crate::models::MediaMetadata {
+            item_id: "vid-1".into(),
+            display_title: Some("Clip".into()),
+            tmdb_id: None,
+            anilist_id: None,
+            year: None,
+            season: None,
+            episode: None,
+            rating: None,
+            overview: None,
+            genres: Vec::new(),
+            poster_file: None,
+            backdrop_file: None,
+            thumb_file: Some("vid-1_thumb.jpg".into()),
+            poster_url: None,
+            backdrop_url: None,
+            thumb_url: None,
+            match_source: "local".into(),
+            locked: false,
+            updated_at_ms: now_ms(),
+        })
+        .unwrap();
 
         let token = db.local_stream_token();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -614,6 +695,7 @@ mod tests {
         let router = build_router(AppState {
             db: db.clone(),
             port,
+            artwork_dir: art_dir,
         });
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -670,6 +752,18 @@ mod tests {
         let synced: Vec<WatchProgress> = sync_resp.json().await.unwrap();
         assert_eq!(synced.len(), 1);
         assert_eq!(synced[0].position_ms, 12_345);
+
+        // 5. Artwork endpoint enforces auth and returns cached JPEG bytes
+        let art_unauth = client.get(format!("{base}/api/v1/artwork/vid-1?kind=thumb")).send().await.unwrap();
+        assert_eq!(art_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let art_ok = client
+            .get(format!("{base}/api/v1/artwork/vid-1?kind=thumb&token={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(art_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(art_ok.headers().get("content-type").unwrap().to_str().unwrap(), "image/jpeg");
+        assert_eq!(&art_ok.bytes().await.unwrap()[..], &fake_jpg[..]);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

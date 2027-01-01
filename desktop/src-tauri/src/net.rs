@@ -192,6 +192,7 @@ pub async fn sync_single_peer(
                         if let Ok(delta) = delta_resp.json::<CatalogDelta>().await {
                             if !delta.items.is_empty() || !delta.deleted_ids.is_empty() {
                                 let _ = db.apply_scan_changes(peer_id, &delta.items, &delta.deleted_ids);
+                                let _ = db.upsert_remote_metadata_from_items(&delta.items);
                             }
                             if delta.cursor_ms > cursor_ms {
                                 let _ = db.set_peer_cursor(peer_id, delta.cursor_ms);

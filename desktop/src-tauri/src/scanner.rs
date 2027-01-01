@@ -59,7 +59,8 @@ pub fn compute_fast_hash(path: &Path, size_bytes: u64) -> std::io::Result<String
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Clean display title from a raw filename (Phase 4 upgrades this to rust-anitomy + TMDB/AniList).
+/// Clean display title fallback retained for legacy callers/tests (main scanner uses `parser::parse_media_filename`).
+#[allow(dead_code)]
 pub fn clean_title(file_name: &str) -> String {
     let stem = Path::new(file_name)
         .file_stem()
@@ -159,7 +160,8 @@ pub fn scan_folder(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&rel);
-        let title = clean_title(file_name);
+        let parsed = crate::parser::parse_media_filename(file_name, folder.category);
+        let title = parsed.title;
         let container = entry
             .path()
             .extension()
@@ -178,6 +180,19 @@ pub fn scan_folder(
             fast_hash,
             container,
             updated_at_ms: timestamp,
+            year: parsed.year,
+            season: parsed.season,
+            episode: parsed.episode,
+            tmdb_id: None,
+            anilist_id: None,
+            rating: None,
+            overview: None,
+            genres: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            thumbnail_url: None,
+            match_source: None,
+            metadata_locked: false,
         });
     }
 
