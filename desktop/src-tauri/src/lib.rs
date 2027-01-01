@@ -4,13 +4,14 @@ mod models;
 mod net;
 mod scanner;
 mod server;
+mod transfer;
 
 use db::Database;
 use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_external_player, safe_resolve_path};
 use models::{
     now_ms, CatalogEntry, DeviceInfo, FolderCategory, NodeStatus, PairingSession, Platform,
-    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, WatchProgress, DEFAULT_PORT,
-    PROTOCOL_VERSION,
+    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, TransferJob, TransferStatus,
+    WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use net::{
     detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
@@ -22,11 +23,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+use transfer::{enqueue_and_spawn, spawn_transfer_worker, TransferManager};
 
 pub struct ManagedCore {
     pub db: Arc<Database>,
     pub port: u16,
+    pub transfers: Arc<TransferManager>,
 }
 
 fn db_file_path(app: &tauri::App) -> PathBuf {
@@ -335,6 +340,72 @@ fn get_local_stream_token(core: State<'_, ManagedCore>) -> String {
     core.db.local_stream_token()
 }
 
+#[tauri::command]
+fn list_transfers(core: State<'_, ManagedCore>) -> Result<Vec<TransferJob>, String> {
+    core.db.list_transfer_jobs().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn enqueue_transfer(
+    core: State<'_, ManagedCore>,
+    item_id: String,
+    device_id: String,
+) -> Result<TransferJob, String> {
+    enqueue_and_spawn(
+        core.db.clone(),
+        core.transfers.clone(),
+        core.port,
+        &item_id,
+        &device_id,
+    )
+}
+
+#[tauri::command]
+fn pause_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.request_pause(&job_id);
+    core.db
+        .update_transfer_status(&job_id, TransferStatus::Paused, None)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn resume_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    let job = core
+        .db
+        .get_transfer_job(&job_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Transfer job not found.".to_string())?;
+    if matches!(job.status, TransferStatus::Completed | TransferStatus::Cancelled) {
+        return Err("Completed or cancelled transfers cannot be resumed.".into());
+    }
+    spawn_transfer_worker(core.db.clone(), core.transfers.clone(), core.port, job.id);
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.request_cancel(&job_id);
+    if let Ok(Some(job)) = core.db.get_transfer_job(&job_id) {
+        let _ = std::fs::remove_file(&job.part_path);
+    }
+    core.db
+        .update_transfer_status(&job_id, TransferStatus::Cancelled, None)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.request_cancel(&job_id);
+    if let Ok(Some(job)) = core.db.get_transfer_job(&job_id) {
+        if job.status != TransferStatus::Completed {
+            let _ = std::fs::remove_file(&job.part_path);
+        }
+    }
+    core.db
+        .delete_transfer_job(&job_id)
+        .map_err(|e| e.to_string())
+}
+
 async fn start_peer_server(db: Arc<Database>, port: u16) {
     let state = AppState { db, port };
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -364,20 +435,79 @@ pub fn run() {
             let db_path = db_file_path(app);
             eprintln!("[muxy] opening DB at {}", db_path.display());
             let db = Arc::new(Database::open(&db_path).expect("failed to initialize muxy SQLite database"));
+            if let Ok(recovered) = db.recover_interrupted_transfers() {
+                if recovered > 0 {
+                    eprintln!("[muxy] recovered {recovered} interrupted transfer(s) as paused");
+                }
+            }
+            let transfers = Arc::new(TransferManager::new());
 
             app.manage(ManagedCore {
                 db: db.clone(),
                 port,
+                transfers,
             });
 
             eprintln!("[muxy] spawning peer server on 0.0.0.0:{port}");
             tauri::async_runtime::spawn(start_peer_server(db.clone(), port));
             tauri::async_runtime::spawn(start_heartbeat_loop(db, port));
 
+            // System tray so background transfers and peer hosting keep running when minimized
+            let tray_ok = (|| -> tauri::Result<()> {
+                let show_item = MenuItem::with_id(app, "show", "Open Muxy", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit Muxy", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+                let mut builder = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("Muxy — Running in background")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(w) = tray.app_handle().get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone());
+                }
+                builder.build(app)?;
+                Ok(())
+            })()
+            .is_ok();
+
             let windows = app.webview_windows();
-            eprintln!("[muxy] webview_windows count = {}", windows.len());
+            eprintln!("[muxy] webview_windows count = {} (tray_ok={tray_ok})", windows.len());
             if let Some(win) = windows.get("main") {
                 eprintln!("[muxy] main window found; visible={:?} title={:?}", win.is_visible(), win.title());
+                if tray_ok {
+                    let win_clone = win.clone();
+                    win.on_window_event(move |event| {
+                        if let WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            let _ = win_clone.hide();
+                        }
+                    });
+                }
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.center();
@@ -404,6 +534,12 @@ pub fn run() {
             save_watch_progress,
             open_external_player,
             get_local_stream_token,
+            list_transfers,
+            enqueue_transfer,
+            pause_transfer,
+            resume_transfer,
+            cancel_transfer,
+            remove_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running muxy");

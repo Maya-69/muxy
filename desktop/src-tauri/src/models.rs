@@ -295,3 +295,93 @@ pub struct StoredPeer {
     pub auth_token: String,
     pub catalog_cursor_ms: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferChunk {
+    pub index: usize,
+    pub offset: u64,
+    pub length: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferManifest {
+    pub item_id: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub chunk_size: usize,
+    pub fast_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_blake3: Option<String>,
+    pub chunks: Vec<TransferChunk>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferStatus {
+    Queued,
+    Running,
+    Paused,
+    Verifying,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TransferStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TransferStatus::Queued => "queued",
+            TransferStatus::Running => "running",
+            TransferStatus::Paused => "paused",
+            TransferStatus::Verifying => "verifying",
+            TransferStatus::Completed => "completed",
+            TransferStatus::Failed => "failed",
+            TransferStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.to_lowercase().as_str() {
+            "running" => TransferStatus::Running,
+            "paused" => TransferStatus::Paused,
+            "verifying" => TransferStatus::Verifying,
+            "completed" => TransferStatus::Completed,
+            "failed" => TransferStatus::Failed,
+            "cancelled" => TransferStatus::Cancelled,
+            _ => TransferStatus::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferJob {
+    pub id: String,
+    pub item_id: String,
+    pub canonical_key: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub file_name: String,
+    pub title: String,
+    pub category: FolderCategory,
+    pub dest_path: String,
+    pub part_path: String,
+    pub total_bytes: u64,
+    pub chunk_size: usize,
+    pub total_chunks: usize,
+    pub completed_chunks: usize,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
+    pub status: TransferStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub concurrency: usize,
+    pub expected_fast_hash: String,
+}

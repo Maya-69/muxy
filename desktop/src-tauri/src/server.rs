@@ -9,6 +9,7 @@ use crate::models::{
     PROTOCOL_VERSION,
 };
 use crate::net::local_addresses;
+use crate::transfer::build_manifest;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -39,6 +40,15 @@ struct CatalogQuery {
 struct AuthQuery {
     #[serde(default)]
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestQuery {
+    #[serde(default)]
+    chunk_size: Option<usize>,
+    #[serde(default)]
+    hashes: Option<bool>,
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> Response {
@@ -447,6 +457,85 @@ async fn progress_sync_handler(
     }
 }
 
+async fn transfer_manifest_handler(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(query): Query<ManifestQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let id = state.db.get_identity(state.port);
+    let Some((item, folder_root)) = state
+        .db
+        .resolve_local_item(&id.device_id, &item_id)
+        .ok()
+        .flatten()
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "ITEM_NOT_FOUND",
+            "Media item not found on this device.",
+            Some("Rescan shared folders if the file was moved or renamed."),
+        );
+    };
+    let Some(full_path) = safe_resolve_path(&folder_root, &item.relative_path) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "ITEM_NOT_FOUND",
+            "Source file path is missing or invalid.",
+            None,
+        );
+    };
+    if !full_path.is_file() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "ITEM_NOT_FOUND",
+            "Source file no longer exists on disk.",
+            None,
+        );
+    }
+
+    let file_name = full_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&item.title)
+        .to_string();
+    let fast_hash = item.fast_hash.clone();
+    let chunk_size = query.chunk_size;
+    let force_hashes = query.hashes;
+    let item_id_clone = item.id.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        build_manifest(
+            &item_id_clone,
+            &file_name,
+            &full_path,
+            &fast_hash,
+            chunk_size,
+            force_hashes,
+        )
+    })
+    .await;
+
+    match result {
+        Ok(Ok(manifest)) => Json(manifest).into_response(),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "IO_ERROR",
+            &format!("Could not compute transfer manifest: {err}"),
+            None,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "IO_ERROR",
+            &err.to_string(),
+            None,
+        ),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -464,6 +553,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/folders", get(folders_handler))
         .route("/api/v1/catalog", get(catalog_handler))
         .route("/api/v1/stream/:item_id", get(stream_handler))
+        .route("/api/v1/transfer/manifest/:item_id", get(transfer_manifest_handler))
         .route("/api/v1/subtitles/:item_id", get(subtitles_list_handler))
         .route("/api/v1/subtitles/:item_id/:sub_id", get(subtitle_vtt_handler))
         .route("/api/v1/progress/sync", post(progress_sync_handler))

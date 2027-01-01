@@ -1,6 +1,7 @@
 use crate::models::{
     is_peer_fresh, now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity,
-    MediaItem, Platform, SharedFolder, StoredPeer, WatchProgress, DEFAULT_PORT,
+    MediaItem, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob, TransferStatus,
+    WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -81,6 +82,43 @@ impl Database {
                 watched INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL,
                 updated_by_device_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS transfer_jobs (
+                id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                canonical_key TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                peer_name TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                dest_path TEXT NOT NULL,
+                part_path TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                chunk_size INTEGER NOT NULL,
+                total_chunks INTEGER NOT NULL DEFAULT 0,
+                completed_chunks INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                speed_bps INTEGER NOT NULL DEFAULT 0,
+                eta_seconds INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                concurrency INTEGER NOT NULL DEFAULT 2,
+                expected_fast_hash TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS transfer_chunks (
+                job_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                offset_bytes INTEGER NOT NULL,
+                length_bytes INTEGER NOT NULL,
+                expected_blake3 TEXT,
+                done INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (job_id, chunk_index),
+                FOREIGN KEY (job_id) REFERENCES transfer_jobs(id) ON DELETE CASCADE
             );
             ",
         )?;
@@ -726,6 +764,219 @@ impl Database {
         self.all_progress()
     }
 
+    pub fn insert_transfer_job(&self, job: &TransferJob) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO transfer_jobs (
+                id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                updated_at_ms, concurrency, expected_fast_hash
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23
+             )",
+            params![
+                job.id,
+                job.item_id,
+                job.canonical_key,
+                job.peer_id,
+                job.peer_name,
+                job.file_name,
+                job.title,
+                job.category.as_str(),
+                job.dest_path,
+                job.part_path,
+                job.total_bytes as i64,
+                job.chunk_size as i64,
+                job.total_chunks as i64,
+                job.completed_chunks as i64,
+                job.downloaded_bytes as i64,
+                job.speed_bps as i64,
+                job.eta_seconds.map(|v| v as i64),
+                job.status.as_str(),
+                job.error,
+                job.created_at_ms,
+                job.updated_at_ms,
+                job.concurrency as i64,
+                job.expected_fast_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_transfer_manifest(
+        &self,
+        job_id: &str,
+        job: &TransferJob,
+        chunks: &[TransferChunk],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE transfer_jobs
+             SET total_bytes=?1, chunk_size=?2, total_chunks=?3, expected_fast_hash=?4, updated_at_ms=?5
+             WHERE id=?6",
+            params![
+                job.total_bytes as i64,
+                job.chunk_size as i64,
+                chunks.len() as i64,
+                job.expected_fast_hash,
+                now_ms(),
+                job_id,
+            ],
+        )?;
+        for ch in chunks {
+            tx.execute(
+                "INSERT OR IGNORE INTO transfer_chunks (job_id, chunk_index, offset_bytes, length_bytes, expected_blake3, done)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![
+                    job_id,
+                    ch.index as i64,
+                    ch.offset as i64,
+                    ch.length as i64,
+                    ch.blake3,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_transfer_chunks(&self, job_id: &str) -> rusqlite::Result<Vec<(TransferChunk, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT chunk_index, offset_bytes, length_bytes, expected_blake3, done
+             FROM transfer_chunks WHERE job_id=?1 ORDER BY chunk_index ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok((
+                TransferChunk {
+                    index: r.get::<_, i64>(0)? as usize,
+                    offset: r.get::<_, i64>(1)? as u64,
+                    length: r.get::<_, i64>(2)? as u64,
+                    blake3: r.get(3)?,
+                },
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    pub fn mark_transfer_chunk_done(
+        &self,
+        job_id: &str,
+        chunk_index: usize,
+        completed_chunks: usize,
+        downloaded_bytes: u64,
+        speed_bps: u64,
+        eta_seconds: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE transfer_chunks SET done=1 WHERE job_id=?1 AND chunk_index=?2",
+            params![job_id, chunk_index as i64],
+        )?;
+        tx.execute(
+            "UPDATE transfer_jobs
+             SET completed_chunks=?1, downloaded_bytes=?2, speed_bps=?3, eta_seconds=?4, updated_at_ms=?5
+             WHERE id=?6",
+            params![
+                completed_chunks as i64,
+                downloaded_bytes as i64,
+                speed_bps as i64,
+                eta_seconds.map(|v| v as i64),
+                now_ms(),
+                job_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_transfer_status(
+        &self,
+        job_id: &str,
+        status: TransferStatus,
+        error: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let speed_reset = matches!(
+            status,
+            TransferStatus::Paused | TransferStatus::Failed | TransferStatus::Cancelled
+        );
+        if speed_reset {
+            conn.execute(
+                "UPDATE transfer_jobs SET status=?1, error=?2, speed_bps=0, eta_seconds=NULL, updated_at_ms=?3 WHERE id=?4",
+                params![status.as_str(), error, now_ms(), job_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE transfer_jobs SET status=?1, error=?2, updated_at_ms=?3 WHERE id=?4",
+                params![status.as_str(), error, now_ms(), job_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_transfer_completed(&self, job_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transfer_jobs
+             SET status='completed', downloaded_bytes=total_bytes, completed_chunks=total_chunks,
+                 speed_bps=0, eta_seconds=0, error=NULL, updated_at_ms=?1
+             WHERE id=?2",
+            params![now_ms(), job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn recover_interrupted_transfers(&self) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transfer_jobs
+             SET status='paused', speed_bps=0, eta_seconds=NULL, updated_at_ms=?1
+             WHERE status IN ('queued', 'running', 'verifying')",
+            params![now_ms()],
+        )
+    }
+
+    pub fn get_transfer_job(&self, job_id: &str) -> rusqlite::Result<Option<TransferJob>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                    dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                    downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                    updated_at_ms, concurrency, expected_fast_hash
+             FROM transfer_jobs WHERE id=?1",
+            params![job_id],
+            row_to_transfer_job,
+        )
+        .optional()
+    }
+
+    pub fn list_transfer_jobs(&self) -> rusqlite::Result<Vec<TransferJob>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                    dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                    downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                    updated_at_ms, concurrency, expected_fast_hash
+             FROM transfer_jobs ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_transfer_job)?;
+        rows.collect()
+    }
+
+    pub fn delete_transfer_job(&self, job_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM transfer_jobs WHERE id=?1", params![job_id])?;
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn default_port() -> u16 {
         DEFAULT_PORT
@@ -738,6 +989,37 @@ pub fn lww_wins(incoming: &WatchProgress, current: &WatchProgress) -> bool {
     } else {
         incoming.updated_by_device_id > current.updated_by_device_id
     }
+}
+
+fn row_to_transfer_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransferJob> {
+    let cat: String = r.get(7)?;
+    let status: String = r.get(17)?;
+    let eta: Option<i64> = r.get(16)?;
+    Ok(TransferJob {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        canonical_key: r.get(2)?,
+        peer_id: r.get(3)?,
+        peer_name: r.get(4)?,
+        file_name: r.get(5)?,
+        title: r.get(6)?,
+        category: FolderCategory::from_str_lossy(&cat),
+        dest_path: r.get(8)?,
+        part_path: r.get(9)?,
+        total_bytes: r.get::<_, i64>(10)?.max(0) as u64,
+        chunk_size: r.get::<_, i64>(11)?.max(1) as usize,
+        total_chunks: r.get::<_, i64>(12)?.max(0) as usize,
+        completed_chunks: r.get::<_, i64>(13)?.max(0) as usize,
+        downloaded_bytes: r.get::<_, i64>(14)?.max(0) as u64,
+        speed_bps: r.get::<_, i64>(15)?.max(0) as u64,
+        eta_seconds: eta.map(|v| v.max(0) as u64),
+        status: TransferStatus::from_str_lossy(&status),
+        error: r.get(18)?,
+        created_at_ms: r.get(19)?,
+        updated_at_ms: r.get(20)?,
+        concurrency: r.get::<_, i64>(21)?.max(1) as usize,
+        expected_fast_hash: r.get(22)?,
+    })
 }
 
 pub fn default_download_dir() -> String {
