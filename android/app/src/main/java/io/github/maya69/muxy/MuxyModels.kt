@@ -88,6 +88,46 @@ data class PairingSession(
     val qrPayload: String
 )
 
+enum class TransferStatus(val wire: String) {
+    QUEUED("queued"),
+    RUNNING("running"),
+    PAUSED("paused"),
+    VERIFYING("verifying"),
+    COMPLETED("completed"),
+    FAILED("failed"),
+    CANCELLED("cancelled");
+
+    companion object {
+        fun fromWire(value: String): TransferStatus =
+            entries.firstOrNull { it.wire.equals(value, ignoreCase = true) } ?: QUEUED
+    }
+}
+
+data class TransferJob(
+    val id: String,
+    val itemId: String,
+    val canonicalKey: String,
+    val peerId: String,
+    val peerName: String,
+    val fileName: String,
+    val title: String,
+    val category: FolderCategory,
+    val destPath: String,
+    val partPath: String,
+    val totalBytes: Long,
+    val chunkSize: Int,
+    val totalChunks: Int,
+    val completedChunks: Int,
+    val downloadedBytes: Long,
+    val speedBps: Long,
+    val etaSeconds: Long?,
+    val status: TransferStatus,
+    val error: String?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+    val concurrency: Int
+)
+
 object MuxyTitleCleaner {
     fun clean(fileName: String): String {
         val stem = fileName.substringBeforeLast('.')

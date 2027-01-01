@@ -35,8 +35,10 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -101,6 +103,7 @@ private val MuxyColors = darkColorScheme(
 private enum class MuxyTab(val label: String) {
     HOME("Home"),
     LIBRARY("Library"),
+    TRANSFERS("Queue"),
     FOLDERS("Folders"),
     DEVICES("Devices")
 }
@@ -185,6 +188,8 @@ private fun MuxyApp(db: MuxyDb) {
     var folders by remember { mutableStateOf(emptyList<SharedFolder>()) }
     var catalog by remember { mutableStateOf(emptyList<CatalogEntry>()) }
     var peers by remember { mutableStateOf(emptyList<PeerDevice>()) }
+    var transfers by remember { mutableStateOf(emptyList<TransferJob>()) }
+    var selectedDetail by remember { mutableStateOf<CatalogEntry?>(null) }
     var selectedCategory by remember { mutableStateOf(FolderCategory.MOVIES) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var hostRunning by remember { mutableStateOf(MuxyHostService.isRunning) }
@@ -226,7 +231,19 @@ private fun MuxyApp(db: MuxyDb) {
         folders = db.listFolders()
         catalog = db.mergedCatalog()
         peers = db.listPeers()
+        transfers = db.listTransferJobs()
         hostRunning = MuxyHostService.isRunning
+    }
+
+    fun startDownload(entry: CatalogEntry) {
+        val res = MuxyTransferService.enqueueDownload(context, db, entry)
+        res.onSuccess {
+            statusText = "Queued ${entry.item.title} -> ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}"
+            tab = MuxyTab.TRANSFERS
+            reload()
+        }.onFailure { err ->
+            statusText = err.message ?: "Could not start download"
+        }
     }
 
     val folderPicker = rememberLauncherForActivityResult(
@@ -270,6 +287,7 @@ private fun MuxyApp(db: MuxyDb) {
     }
 
     LaunchedEffect(Unit) {
+        db.recoverInterruptedTransfers()
         reload()
         // Auto-sync peer online/offline state and catalog deltas every 5 seconds
         while (isActive) {
@@ -281,6 +299,16 @@ private fun MuxyApp(db: MuxyDb) {
             }
             reload()
             delay(5000L)
+        }
+    }
+
+    val hasActiveTransfers = transfers.any {
+        it.status == TransferStatus.QUEUED || it.status == TransferStatus.RUNNING || it.status == TransferStatus.VERIFYING
+    }
+    LaunchedEffect(hasActiveTransfers) {
+        while (isActive && hasActiveTransfers) {
+            transfers = db.listTransferJobs()
+            delay(1000L)
         }
     }
 
@@ -344,13 +372,34 @@ private fun MuxyApp(db: MuxyDb) {
                     featured = catalog.firstOrNull(),
                     peers = peers,
                     onWatchFeatured = { featured -> openEntry(featured) },
+                    onDownloadFeatured = { featured -> startDownload(featured) },
                     onOpenFolders = { tab = MuxyTab.FOLDERS },
                     onOpenDevices = { tab = MuxyTab.DEVICES }
                 )
 
                 MuxyTab.LIBRARY -> LibraryView(
                     catalog = catalog,
-                    onPlay = { entry -> openEntry(entry) }
+                    onSelect = { entry -> selectedDetail = entry }
+                )
+
+                MuxyTab.TRANSFERS -> TransfersView(
+                    transfers = transfers,
+                    onPause = { jobId ->
+                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_PAUSE, jobId)
+                        reload()
+                    },
+                    onResume = { jobId ->
+                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_RESUME, jobId)
+                        reload()
+                    },
+                    onCancel = { jobId ->
+                        MuxyTransferService.dispatchAction(context, MuxyTransferService.ACTION_CANCEL, jobId)
+                        reload()
+                    },
+                    onRemove = { jobId ->
+                        db.deleteTransferJob(jobId)
+                        reload()
+                    }
                 )
 
                 MuxyTab.FOLDERS -> FoldersView(
@@ -469,10 +518,13 @@ private fun MuxyApp(db: MuxyDb) {
         ) {
             MuxyTab.entries.forEach { item ->
                 val active = item == tab
+                val badge = if (item == MuxyTab.TRANSFERS && hasActiveTransfers) {
+                    " (${transfers.count { it.status == TransferStatus.RUNNING || it.status == TransferStatus.QUEUED }})"
+                } else ""
                 Text(
-                    text = item.label,
+                    text = "${item.label}$badge",
                     color = if (active) Obsidian else SlateCard.copy(alpha = 0.55f),
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                     modifier = Modifier.clickable { tab = item }
                 )
@@ -491,6 +543,68 @@ private fun MuxyApp(db: MuxyDb) {
             }
         )
     }
+
+    selectedDetail?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { selectedDetail = null },
+            containerColor = SlateCard,
+            title = {
+                Text(entry.item.title, color = Ice, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${if (entry.online) "Online" else "Offline"} · ${entry.deviceName}",
+                        color = if (entry.online) OnlineGreen else MutedMeta,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "${MuxyTitleCleaner.formatBytes(entry.item.sizeBytes)} · ${(entry.item.container ?: "VIDEO").uppercase()}",
+                        color = MutedMeta,
+                        fontSize = 12.sp
+                    )
+                    if (!entry.isLocal) {
+                        Text(
+                            "Downloads save to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER} with chunked resume.",
+                            color = MutedMeta,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!entry.isLocal && entry.online) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedDetail = null
+                                startDownload(entry)
+                            },
+                            shape = CircleShape
+                        ) {
+                            Text("Download", color = Ice, fontSize = 12.sp)
+                        }
+                    }
+                    Button(
+                        enabled = entry.online,
+                        onClick = {
+                            selectedDetail = null
+                            openEntry(entry)
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
+                    ) {
+                        Text(if (entry.online) "Watch" else "Offline", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedDetail = null }) {
+                    Text("Close", color = MutedMeta, fontSize = 12.sp)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -498,6 +612,7 @@ private fun HomeView(
     featured: CatalogEntry?,
     peers: List<PeerDevice>,
     onWatchFeatured: (CatalogEntry) -> Unit,
+    onDownloadFeatured: (CatalogEntry) -> Unit,
     onOpenFolders: () -> Unit,
     onOpenDevices: () -> Unit
 ) {
@@ -624,6 +739,15 @@ private fun HomeView(
                         else "Watch"
                         Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (!featured.isLocal && featured.online) {
+                        OutlinedButton(
+                            onClick = { onDownloadFeatured(featured) },
+                            shape = CircleShape,
+                            modifier = Modifier.height(46.dp)
+                        ) {
+                            Text("Download", color = Ice, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
                 }
             }
         } else {
@@ -682,7 +806,7 @@ private fun HomeView(
 @Composable
 private fun LibraryView(
     catalog: List<CatalogEntry>,
-    onPlay: (CatalogEntry) -> Unit
+    onSelect: (CatalogEntry) -> Unit
 ) {
     if (catalog.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -706,7 +830,7 @@ private fun LibraryView(
                     .clip(RoundedCornerShape(20.dp))
                     .background(SlateCard)
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
-                    .clickable(enabled = entry.online) { onPlay(entry) }
+                    .clickable { onSelect(entry) }
             ) {
                 Box(
                     modifier = Modifier
@@ -786,6 +910,93 @@ private fun LibraryView(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransfersView(
+    transfers: List<TransferJob>,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onRemove: (String) -> Unit
+) {
+    if (transfers.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                "No transfers yet. Tap any remote item in Library to download to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
+                color = MutedMeta,
+                fontSize = 13.sp
+            )
+        }
+        return
+    }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(transfers, key = { it.id }) { job ->
+            val pct = if (job.totalBytes > 0L) (job.downloadedBytes.toFloat() / job.totalBytes.toFloat()).coerceIn(0f, 1f) else if (job.status == TransferStatus.COMPLETED) 1f else 0f
+            val isActive = job.status == TransferStatus.QUEUED || job.status == TransferStatus.RUNNING || job.status == TransferStatus.VERIFYING
+            val canResume = job.status == TransferStatus.PAUSED || job.status == TransferStatus.FAILED
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(SlateCard)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(job.title, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${job.status.wire.uppercase()} · ${job.concurrency}x · ${MuxyTitleCleaner.formatBytes(job.downloadedBytes)} / ${MuxyTitleCleaner.formatBytes(job.totalBytes)}",
+                            color = MutedMeta,
+                            fontSize = 11.sp
+                        )
+                        if (job.status == TransferStatus.RUNNING) {
+                            Text(
+                                "${MuxyTransferHelpers.formatSpeed(job.speedBps)} · ETA ${MuxyTransferHelpers.formatEta(job.etaSeconds)} · ${job.completedChunks}/${job.totalChunks} chunks",
+                                color = OnlineGreen,
+                                fontSize = 11.sp
+                            )
+                        }
+                        if (job.error != null) {
+                            Text(job.error, color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                        }
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { pct },
+                    color = if (job.status == TransferStatus.COMPLETED) OnlineGreen else Ice,
+                    trackColor = Obsidian,
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isActive) {
+                        OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
+                            Text("Pause", color = Ice, fontSize = 11.sp)
+                        }
+                    }
+                    if (canResume) {
+                        Button(
+                            onClick = { onResume(job.id) },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
+                        ) {
+                            Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (isActive || canResume) {
+                        TextButton(onClick = { onCancel(job.id) }) {
+                            Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                        }
+                    } else {
+                        TextButton(onClick = { onRemove(job.id) }) {
+                            Text("Remove", color = MutedMeta, fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }

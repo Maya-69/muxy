@@ -8,7 +8,7 @@ import android.os.Build
 import org.json.JSONArray
 import java.util.UUID
 
-class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 2) {
+class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 3) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -90,6 +90,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             )
             """.trimIndent()
         )
+        createTransferTables(db)
 
         val devId = "mx-${UUID.randomUUID().toString().replace("-", "")}"
         val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android Device" }
@@ -107,13 +108,61 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
         if (oldVersion < 2) {
             createWatchProgressTable(db)
         }
+        if (oldVersion < 3) {
+            createTransferTables(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (!db.isReadOnly) {
             createWatchProgressTable(db)
+            createTransferTables(db)
         }
+    }
+
+    private fun createTransferTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS transfer_jobs (
+                id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                canonical_key TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                peer_name TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                dest_path TEXT NOT NULL,
+                part_path TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                chunk_size INTEGER NOT NULL,
+                total_chunks INTEGER NOT NULL DEFAULT 0,
+                completed_chunks INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                speed_bps INTEGER NOT NULL DEFAULT 0,
+                eta_seconds INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                concurrency INTEGER NOT NULL DEFAULT 2
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS transfer_chunks (
+                job_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                offset_bytes INTEGER NOT NULL,
+                length_bytes INTEGER NOT NULL,
+                expected_blake3 TEXT,
+                done INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (job_id, chunk_index)
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createWatchProgressTable(db: SQLiteDatabase) {
@@ -129,6 +178,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             )
             """.trimIndent()
         )
+        createTransferTables(db)
     }
 
     fun deviceId(): String = getMeta("device_id") ?: "mx-android"
@@ -559,5 +609,171 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
     fun mergeProgressLww(incoming: List<WatchProgress>): List<WatchProgress> {
         incoming.forEach { upsertProgressLww(it) }
         return allProgress()
+    }
+
+    fun insertTransferJob(job: TransferJob) {
+        writableDatabase.execSQL(
+            """
+            INSERT INTO transfer_jobs (
+                id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                updated_at_ms, concurrency
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+            arrayOf<Any?>(
+                job.id, job.itemId, job.canonicalKey, job.peerId, job.peerName,
+                job.fileName, job.title, job.category.wire, job.destPath, job.partPath,
+                job.totalBytes, job.chunkSize, job.totalChunks, job.completedChunks,
+                job.downloadedBytes, job.speedBps, job.etaSeconds, job.status.wire,
+                job.error, job.createdAtMs, job.updatedAtMs, job.concurrency
+            )
+        )
+    }
+
+    fun saveTransferManifest(jobId: String, totalBytes: Long, chunkSize: Int, chunks: List<TransferChunkPlan>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                "UPDATE transfer_jobs SET total_bytes=?, chunk_size=?, total_chunks=?, updated_at_ms=? WHERE id=?",
+                arrayOf<Any>(totalBytes, chunkSize, chunks.size, System.currentTimeMillis(), jobId)
+            )
+            for (ch in chunks) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO transfer_chunks (job_id, chunk_index, offset_bytes, length_bytes, expected_blake3, done) VALUES (?, ?, ?, ?, ?, 0)",
+                    arrayOf<Any?>(jobId, ch.index, ch.offset, ch.length, ch.blake3)
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun listTransferChunks(jobId: String): List<Pair<TransferChunkPlan, Boolean>> {
+        val out = mutableListOf<Pair<TransferChunkPlan, Boolean>>()
+        readableDatabase.rawQuery(
+            "SELECT chunk_index, offset_bytes, length_bytes, expected_blake3, done FROM transfer_chunks WHERE job_id=? ORDER BY chunk_index ASC",
+            arrayOf(jobId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    TransferChunkPlan(
+                        index = c.getInt(0),
+                        offset = c.getLong(1),
+                        length = c.getLong(2),
+                        blake3 = if (c.isNull(3)) null else c.getString(3)
+                    ) to (c.getInt(4) != 0)
+                )
+            }
+        }
+        return out
+    }
+
+    fun markTransferChunkDone(
+        jobId: String,
+        chunkIndex: Int,
+        completedChunks: Int,
+        downloadedBytes: Long,
+        speedBps: Long,
+        etaSeconds: Long?
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                "UPDATE transfer_chunks SET done=1 WHERE job_id=? AND chunk_index=?",
+                arrayOf<Any>(jobId, chunkIndex)
+            )
+            db.execSQL(
+                "UPDATE transfer_jobs SET completed_chunks=?, downloaded_bytes=?, speed_bps=?, eta_seconds=?, updated_at_ms=? WHERE id=?",
+                arrayOf<Any?>(completedChunks, downloadedBytes, speedBps, etaSeconds, System.currentTimeMillis(), jobId)
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun updateTransferStatus(jobId: String, status: TransferStatus, error: String? = null) {
+        val resetSpeed = status == TransferStatus.PAUSED || status == TransferStatus.FAILED || status == TransferStatus.CANCELLED
+        if (resetSpeed) {
+            writableDatabase.execSQL(
+                "UPDATE transfer_jobs SET status=?, error=?, speed_bps=0, eta_seconds=NULL, updated_at_ms=? WHERE id=?",
+                arrayOf<Any?>(status.wire, error, System.currentTimeMillis(), jobId)
+            )
+        } else {
+            writableDatabase.execSQL(
+                "UPDATE transfer_jobs SET status=?, error=?, updated_at_ms=? WHERE id=?",
+                arrayOf<Any?>(status.wire, error, System.currentTimeMillis(), jobId)
+            )
+        }
+    }
+
+    fun markTransferCompleted(jobId: String, destPath: String) {
+        writableDatabase.execSQL(
+            "UPDATE transfer_jobs SET status='completed', dest_path=?, downloaded_bytes=total_bytes, completed_chunks=total_chunks, speed_bps=0, eta_seconds=0, error=NULL, updated_at_ms=? WHERE id=?",
+            arrayOf<Any>(destPath, System.currentTimeMillis(), jobId)
+        )
+    }
+
+    fun recoverInterruptedTransfers() {
+        writableDatabase.execSQL(
+            "UPDATE transfer_jobs SET status='paused', speed_bps=0, eta_seconds=NULL, updated_at_ms=? WHERE status IN ('queued', 'running', 'verifying')",
+            arrayOf<Any>(System.currentTimeMillis())
+        )
+    }
+
+    fun getTransferJob(jobId: String): TransferJob? =
+        listTransferJobs().firstOrNull { it.id == jobId }
+
+    fun listTransferJobs(): List<TransferJob> {
+        val out = mutableListOf<TransferJob>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                   dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                   downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                   updated_at_ms, concurrency
+            FROM transfer_jobs ORDER BY created_at_ms DESC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    TransferJob(
+                        id = c.getString(0),
+                        itemId = c.getString(1),
+                        canonicalKey = c.getString(2),
+                        peerId = c.getString(3),
+                        peerName = c.getString(4),
+                        fileName = c.getString(5),
+                        title = c.getString(6),
+                        category = FolderCategory.fromWire(c.getString(7)),
+                        destPath = c.getString(8),
+                        partPath = c.getString(9),
+                        totalBytes = c.getLong(10),
+                        chunkSize = c.getInt(11),
+                        totalChunks = c.getInt(12),
+                        completedChunks = c.getInt(13),
+                        downloadedBytes = c.getLong(14),
+                        speedBps = c.getLong(15),
+                        etaSeconds = if (c.isNull(16)) null else c.getLong(16),
+                        status = TransferStatus.fromWire(c.getString(17)),
+                        error = if (c.isNull(18)) null else c.getString(18),
+                        createdAtMs = c.getLong(19),
+                        updatedAtMs = c.getLong(20),
+                        concurrency = c.getInt(21)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun deleteTransferJob(jobId: String) {
+        writableDatabase.execSQL("DELETE FROM transfer_chunks WHERE job_id=?", arrayOf<Any>(jobId))
+        writableDatabase.execSQL("DELETE FROM transfer_jobs WHERE id=?", arrayOf<Any>(jobId))
     }
 }

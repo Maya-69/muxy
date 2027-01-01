@@ -260,6 +260,31 @@ private class EmbeddedMuxyServer(
                 })
             }
 
+            path.startsWith("/api/v1/transfer/manifest/") && session.method == Method.GET -> {
+                if (authorized(session) == null) return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                val itemId = path.removePrefix("/api/v1/transfer/manifest/").trim()
+                val (item, folder) = db.findLocalItemWithFolder(itemId)
+                    ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found")
+                val doc = resolveSafFile(folder.path, item.relativePath)
+                    ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "File missing on Android storage")
+                val totalLen = doc.length()
+                val requestedChunk = session.parameters["chunkSize"]?.firstOrNull()?.toIntOrNull()
+                val chunkSize = MuxyTransferHelpers.clampChunkSize(requestedChunk)
+                val chunks = MuxyTransferHelpers.planChunks(totalLen, chunkSize)
+                val fileName = doc.name ?: item.relativePath.substringAfterLast('/')
+                json(
+                    Response.Status.OK,
+                    MuxyTransferHelpers.manifestToJson(
+                        itemId = item.id,
+                        fileName = fileName,
+                        totalBytes = totalLen,
+                        chunkSize = chunkSize,
+                        fastHash = item.fastHash,
+                        chunks = chunks
+                    )
+                )
+            }
+
             path.startsWith("/api/v1/stream/") && session.method == Method.GET -> {
                 if (authorized(session, allowQueryToken = true) == null) {
                     return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
