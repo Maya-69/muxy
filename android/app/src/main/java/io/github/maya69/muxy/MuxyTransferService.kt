@@ -515,9 +515,9 @@ class MuxyTransferService : Service() {
         private val liveMap = ConcurrentHashMap<String, LiveProgress>()
 
         fun listMergedTransfers(db: MuxyDb): List<TransferJob> {
-            val downloads = db.listTransferJobs().map { job ->
+            return db.listTransferJobs().map { job ->
                 val live = liveMap[job.id]
-                if (live != null && (job.status == TransferStatus.RUNNING || job.status == TransferStatus.QUEUED)) {
+                if (job.direction == "download" && live != null && (job.status == TransferStatus.RUNNING || job.status == TransferStatus.QUEUED)) {
                     job.copy(
                         downloadedBytes = live.downloadedBytes,
                         completedChunks = live.completedChunks,
@@ -528,7 +528,6 @@ class MuxyTransferService : Service() {
                     job
                 }
             }
-            return (MuxyHostService.listActiveUploads() + downloads).sortedByDescending { it.updatedAtMs }
         }
 
         fun enqueueDownload(context: Context, db: MuxyDb, entry: CatalogEntry): Result<TransferJob> = runCatching {

@@ -27,6 +27,7 @@ desktop/.vite/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/bin/
+desktop/src-tauri/binaries/
 Cargo.lock.bak
 
 # Android / Gradle

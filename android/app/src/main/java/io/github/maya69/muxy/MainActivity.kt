@@ -991,30 +991,28 @@ private fun TransfersView(
                     trackColor = Obsidian,
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
                 )
-                if (!isUpload) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (isActive) {
-                            OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
-                                Text("Pause", color = Ice, fontSize = 11.sp)
-                            }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!isUpload && isActive) {
+                        OutlinedButton(onClick = { onPause(job.id) }, shape = CircleShape) {
+                            Text("Pause", color = Ice, fontSize = 11.sp)
                         }
-                        if (canResume) {
-                            Button(
-                                onClick = { onResume(job.id) },
-                                shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
-                            ) {
-                                Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                    }
+                    if (canResume) {
+                        Button(
+                            onClick = { onResume(job.id) },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian)
+                        ) {
+                            Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
-                        if (isActive || canResume) {
-                            TextButton(onClick = { onCancel(job.id) }) {
-                                Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
-                            }
-                        } else {
-                            TextButton(onClick = { onRemove(job.id) }) {
-                                Text("Remove", color = MutedMeta, fontSize = 11.sp)
-                            }
+                    }
+                    if (!isUpload && (isActive || canResume)) {
+                        TextButton(onClick = { onCancel(job.id) }) {
+                            Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                        }
+                    } else {
+                        TextButton(onClick = { onRemove(job.id) }) {
+                            Text("Remove", color = MutedMeta, fontSize = 11.sp)
                         }
                     }
                 }

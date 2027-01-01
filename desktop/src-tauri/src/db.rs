@@ -1,7 +1,7 @@
 use crate::models::{
     is_peer_fresh, now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity,
-    MediaItem, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob, TransferStatus,
-    WatchProgress, DEFAULT_PORT,
+    MediaItem, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob,
+    TransferProgressReport, TransferStatus, WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -107,7 +107,9 @@ impl Database {
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 concurrency INTEGER NOT NULL DEFAULT 2,
-                expected_fast_hash TEXT NOT NULL DEFAULT ''
+                expected_fast_hash TEXT NOT NULL DEFAULT '',
+                direction TEXT NOT NULL DEFAULT 'download',
+                aria2_gid TEXT
             );
 
             CREATE TABLE IF NOT EXISTS transfer_chunks (
@@ -126,8 +128,21 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
         };
+        db.migrate_columns();
         db.ensure_identity()?;
         Ok(db)
+    }
+
+    fn migrate_columns(&self) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "ALTER TABLE transfer_jobs ADD COLUMN direction TEXT NOT NULL DEFAULT 'download'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE transfer_jobs ADD COLUMN aria2_gid TEXT",
+            [],
+        );
     }
 
     #[cfg(test)]
@@ -771,12 +786,12 @@ impl Database {
                 id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
                 dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
                 downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
-                updated_at_ms, concurrency, expected_fast_hash
+                updated_at_ms, concurrency, expected_fast_hash, direction, aria2_gid
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23
+                ?21, ?22, ?23, ?24, ?25
              )",
             params![
                 job.id,
@@ -802,6 +817,103 @@ impl Database {
                 job.updated_at_ms,
                 job.concurrency as i64,
                 job.expected_fast_hash,
+                job.direction,
+                job.aria2_gid,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persists sender-side upload reports permanently in SQLite so they never vanish on pause/fail.
+    pub fn upsert_upload_job(
+        &self,
+        peer_id: &str,
+        peer_name: &str,
+        report: &TransferProgressReport,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let row_id = format!("up-{}-{}", peer_id, report.transfer_id);
+        let now = now_ms();
+        let safe_done = report.transferred_bytes.min(report.total_bytes.max(report.transferred_bytes));
+        conn.execute(
+            "INSERT INTO transfer_jobs (
+                id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                updated_at_ms, concurrency, expected_fast_hash, direction, aria2_gid
+             ) VALUES (
+                ?1, ?2, '', ?3, ?4, ?5, ?6, 'personal',
+                '', '', ?7, 4194304, 0, 0,
+                ?8, ?9, ?10, ?11, NULL, ?12,
+                ?12, ?13, '', 'upload', NULL
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                peer_name=excluded.peer_name,
+                total_bytes=CASE WHEN excluded.total_bytes > 0 THEN excluded.total_bytes ELSE transfer_jobs.total_bytes END,
+                downloaded_bytes=excluded.downloaded_bytes,
+                speed_bps=excluded.speed_bps,
+                eta_seconds=excluded.eta_seconds,
+                status=excluded.status,
+                concurrency=excluded.concurrency,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                row_id,
+                report.item_id,
+                peer_id,
+                peer_name,
+                report.file_name,
+                report.title,
+                report.total_bytes as i64,
+                safe_done as i64,
+                report.speed_bps as i64,
+                report.eta_seconds.map(|v| v as i64),
+                report.status.as_str(),
+                now,
+                report.concurrency.max(1) as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_transfer_aria2_gid(&self, job_id: &str, gid: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transfer_jobs SET aria2_gid=?1, updated_at_ms=?2 WHERE id=?3",
+            params![gid, now_ms(), job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_transfer_snapshot(
+        &self,
+        job_id: &str,
+        status: TransferStatus,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        eta_seconds: Option<u64>,
+        error: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE transfer_jobs
+             SET status=?1,
+                 downloaded_bytes=?2,
+                 total_bytes=CASE WHEN ?3 > 0 THEN ?3 ELSE total_bytes END,
+                 speed_bps=?4,
+                 eta_seconds=?5,
+                 error=?6,
+                 updated_at_ms=?7
+             WHERE id=?8",
+            params![
+                status.as_str(),
+                downloaded_bytes as i64,
+                total_bytes as i64,
+                speed_bps as i64,
+                eta_seconds.map(|v| v as i64),
+                error,
+                now_ms(),
+                job_id,
             ],
         )?;
         Ok(())
@@ -955,7 +1067,7 @@ impl Database {
         conn.execute(
             "UPDATE transfer_jobs
              SET status='paused', speed_bps=0, eta_seconds=NULL, updated_at_ms=?1
-             WHERE status IN ('queued', 'running', 'verifying')",
+             WHERE direction='download' AND status IN ('queued', 'running', 'verifying')",
             params![now_ms()],
         )
     }
@@ -966,7 +1078,7 @@ impl Database {
             "SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
                     dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
                     downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
-                    updated_at_ms, concurrency, expected_fast_hash
+                    updated_at_ms, concurrency, expected_fast_hash, direction, aria2_gid
              FROM transfer_jobs WHERE id=?1",
             params![job_id],
             row_to_transfer_job,
@@ -980,8 +1092,8 @@ impl Database {
             "SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
                     dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
                     downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
-                    updated_at_ms, concurrency, expected_fast_hash
-             FROM transfer_jobs ORDER BY created_at_ms DESC",
+                    updated_at_ms, concurrency, expected_fast_hash, direction, aria2_gid
+             FROM transfer_jobs ORDER BY updated_at_ms DESC",
         )?;
         let rows = stmt.query_map([], row_to_transfer_job)?;
         rows.collect()
@@ -1011,6 +1123,8 @@ fn row_to_transfer_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransferJob> {
     let cat: String = r.get(7)?;
     let status: String = r.get(17)?;
     let eta: Option<i64> = r.get(16)?;
+    let direction: String = r.get(23).unwrap_or_else(|_| "download".into());
+    let aria2_gid: Option<String> = r.get(24).unwrap_or(None);
     Ok(TransferJob {
         id: r.get(0)?,
         item_id: r.get(1)?,
@@ -1035,7 +1149,8 @@ fn row_to_transfer_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransferJob> {
         updated_at_ms: r.get(20)?,
         concurrency: r.get::<_, i64>(21)?.max(1) as usize,
         expected_fast_hash: r.get(22)?,
-        direction: "download".into(),
+        direction,
+        aria2_gid,
     })
 }
 

@@ -1,3 +1,4 @@
+mod aria2;
 mod db;
 mod media;
 mod models;
@@ -10,8 +11,8 @@ use db::Database;
 use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_external_player, safe_resolve_path};
 use models::{
     now_ms, CatalogEntry, DeviceInfo, FolderCategory, NodeStatus, PairingSession, Platform,
-    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, TransferJob, TransferStatus,
-    WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
+    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, TransferJob, WatchProgress,
+    DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use net::{
     detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WindowEvent};
-use transfer::{enqueue_and_spawn, spawn_transfer_worker, TransferManager};
+use transfer::TransferManager;
 
 pub struct ManagedCore {
     pub db: Arc<Database>,
@@ -346,68 +347,38 @@ fn list_transfers(core: State<'_, ManagedCore>) -> Result<Vec<TransferJob>, Stri
 }
 
 #[tauri::command]
-fn enqueue_transfer(
+async fn enqueue_transfer(
     core: State<'_, ManagedCore>,
     item_id: String,
     device_id: String,
 ) -> Result<TransferJob, String> {
-    enqueue_and_spawn(
-        core.db.clone(),
-        core.transfers.clone(),
-        core.port,
-        &item_id,
-        &device_id,
-    )
+    core.transfers
+        .enqueue(core.db.clone(), core.port, &item_id, &device_id)
+        .await
 }
 
 #[tauri::command]
-fn pause_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
-    core.transfers.request_pause(&job_id);
-    core.db
-        .update_transfer_status(&job_id, TransferStatus::Paused, None)
-        .map_err(|e| e.to_string())
+async fn pause_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.pause(&core.db, &job_id).await
 }
 
 #[tauri::command]
-fn resume_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
-    let job = core
-        .db
-        .get_transfer_job(&job_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Transfer job not found.".to_string())?;
-    if matches!(job.status, TransferStatus::Completed | TransferStatus::Cancelled) {
-        return Err("Completed or cancelled transfers cannot be resumed.".into());
-    }
-    spawn_transfer_worker(core.db.clone(), core.transfers.clone(), core.port, job.id);
-    Ok(())
+async fn resume_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.resume(&core.db, &job_id).await
 }
 
 #[tauri::command]
-fn cancel_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
-    core.transfers.request_cancel(&job_id);
-    if let Ok(Some(job)) = core.db.get_transfer_job(&job_id) {
-        let _ = std::fs::remove_file(&job.part_path);
-    }
-    core.db
-        .update_transfer_status(&job_id, TransferStatus::Cancelled, None)
-        .map_err(|e| e.to_string())
+async fn cancel_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.cancel(&core.db, &job_id).await
 }
 
 #[tauri::command]
-fn remove_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
-    core.transfers.request_cancel(&job_id);
-    if let Ok(Some(job)) = core.db.get_transfer_job(&job_id) {
-        if job.status != TransferStatus::Completed {
-            let _ = std::fs::remove_file(&job.part_path);
-        }
-    }
-    core.db
-        .delete_transfer_job(&job_id)
-        .map_err(|e| e.to_string())
+async fn remove_transfer(core: State<'_, ManagedCore>, job_id: String) -> Result<(), String> {
+    core.transfers.remove(&core.db, &job_id).await
 }
 
-async fn start_peer_server(db: Arc<Database>, port: u16, transfers: Arc<TransferManager>) {
-    let state = AppState { db, port, transfers };
+async fn start_peer_server(db: Arc<Database>, port: u16) {
+    let state = AppState { db, port };
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
         let _ = axum::serve(listener, build_router(state)).await;
@@ -422,6 +393,14 @@ async fn start_heartbeat_loop(db: Arc<Database>, port: u16) {
     }
 }
 
+async fn start_transfer_poll_loop(db: Arc<Database>, transfers: Arc<TransferManager>, port: u16) {
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        interval.tick().await;
+        transfers.sync_once(&db, port).await;
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -433,6 +412,10 @@ pub fn run() {
                 .unwrap_or(DEFAULT_PORT);
 
             let db_path = db_file_path(app);
+            let app_data_dir = db_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::env::temp_dir().join("muxy"));
             eprintln!("[muxy] opening DB at {}", db_path.display());
             let db = Arc::new(Database::open(&db_path).expect("failed to initialize muxy SQLite database"));
             if let Ok(recovered) = db.recover_interrupted_transfers() {
@@ -440,7 +423,7 @@ pub fn run() {
                     eprintln!("[muxy] recovered {recovered} interrupted transfer(s) as paused");
                 }
             }
-            let transfers = Arc::new(TransferManager::new());
+            let transfers = Arc::new(TransferManager::new(&app_data_dir));
 
             app.manage(ManagedCore {
                 db: db.clone(),
@@ -449,8 +432,9 @@ pub fn run() {
             });
 
             eprintln!("[muxy] spawning peer server on 0.0.0.0:{port}");
-            tauri::async_runtime::spawn(start_peer_server(db.clone(), port, transfers));
-            tauri::async_runtime::spawn(start_heartbeat_loop(db, port));
+            tauri::async_runtime::spawn(start_peer_server(db.clone(), port));
+            tauri::async_runtime::spawn(start_heartbeat_loop(db.clone(), port));
+            tauri::async_runtime::spawn(start_transfer_poll_loop(db, transfers, port));
 
             // System tray so background transfers and peer hosting keep running when minimized
             let tray_ok = (|| -> tauri::Result<()> {

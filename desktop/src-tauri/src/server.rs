@@ -9,7 +9,7 @@ use crate::models::{
     WatchProgress, PROTOCOL_VERSION,
 };
 use crate::net::local_addresses;
-use crate::transfer::{build_manifest, TransferManager};
+use crate::transfer::build_manifest;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -28,7 +28,6 @@ use tower_http::cors::{Any, CorsLayer};
 pub struct AppState {
     pub db: Arc<Database>,
     pub port: u16,
-    pub transfers: Arc<TransferManager>,
 }
 
 #[derive(Deserialize)]
@@ -546,9 +545,7 @@ async fn transfer_report_handler(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    state
-        .transfers
-        .record_upload_report(&peer.id, &peer.name, report);
+    let _ = state.db.upsert_upload_job(&peer.id, &peer.name, &report);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -617,7 +614,6 @@ mod tests {
         let router = build_router(AppState {
             db: db.clone(),
             port,
-            transfers: Arc::new(TransferManager::new()),
         });
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;

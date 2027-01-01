@@ -450,7 +450,7 @@ export default function App() {
               <div>
                 <h1 className="text-2xl font-bold">Transfers</h1>
                 <p className="text-sm text-mutedMeta">
-                  Adaptive parallel HTTP Range chunks with BLAKE3 verification & crash resume. Destination:{" "}
+                  Powered by built-in <strong>aria2c</strong> with session crash-resume & live sender/receiver status. Destination:{" "}
                   <span className="text-ice">{status?.downloadDir ?? "Downloads/muxy"}</span>
                 </p>
               </div>
@@ -525,46 +525,44 @@ export default function App() {
                             <div className="mt-1 text-xs text-red-300">{job.error}</div>
                           )}
                         </div>
-                        {!isUpload && (
-                          <div className="flex items-center gap-1.5">
-                            {isActive && (
-                              <button
-                                onClick={() => void handleTransferAction(job.id, "pause")}
-                                className="inline-flex items-center gap-1 rounded-full border border-white/15 px-3 py-1 text-xs text-ice hover:bg-white/10"
-                              >
-                                <Pause className="h-3.5 w-3.5" />
-                                Pause
-                              </button>
-                            )}
-                            {canResume && (
-                              <button
-                                onClick={() => void handleTransferAction(job.id, "resume")}
-                                className="inline-flex items-center gap-1 rounded-full bg-ice px-3 py-1 text-xs font-semibold text-obsidian hover:bg-white"
-                              >
-                                <Play className="h-3.5 w-3.5 fill-current" />
-                                Resume
-                              </button>
-                            )}
-                            {(isActive || canResume) && (
-                              <button
-                                onClick={() => void handleTransferAction(job.id, "cancel")}
-                                className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                                Cancel
-                              </button>
-                            )}
-                            {!isActive && (
-                              <button
-                                onClick={() => void handleTransferAction(job.id, "remove")}
-                                className="inline-flex items-center gap-1 rounded-full border border-white/10 px-2.5 py-1 text-xs text-mutedMeta hover:text-ice"
-                                title="Remove from list"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          {!isUpload && isActive && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "pause")}
+                              className="inline-flex items-center gap-1 rounded-full border border-white/15 px-3 py-1 text-xs text-ice hover:bg-white/10"
+                            >
+                              <Pause className="h-3.5 w-3.5" />
+                              Pause
+                            </button>
+                          )}
+                          {canResume && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "resume")}
+                              className="inline-flex items-center gap-1 rounded-full bg-ice px-3 py-1 text-xs font-semibold text-obsidian hover:bg-white"
+                            >
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                              Resume
+                            </button>
+                          )}
+                          {!isUpload && (isActive || canResume) && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "cancel")}
+                              className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Cancel
+                            </button>
+                          )}
+                          {(!isActive || isUpload) && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "remove")}
+                              className="inline-flex items-center gap-1 rounded-full border border-white/10 px-2.5 py-1 text-xs text-mutedMeta hover:text-ice"
+                              title="Remove from list"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-obsidian">
                         <div

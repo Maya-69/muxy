@@ -386,6 +386,8 @@ pub struct TransferJob {
     pub expected_fast_hash: String,
     #[serde(default = "default_direction_download")]
     pub direction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aria2_gid: Option<String>,
 }
 
 fn default_direction_download() -> String {

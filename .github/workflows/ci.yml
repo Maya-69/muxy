@@ -51,6 +51,15 @@ jobs:
             patchelf \
             libssl-dev \
             libgtk-3-dev
+      - name: Fetch built-in aria2c sidecar (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: .
+        run: chmod +x scripts/fetch-aria2c.sh && ./scripts/fetch-aria2c.sh
+      - name: Fetch built-in aria2c sidecar (Windows)
+        if: matrix.os == 'windows-latest'
+        working-directory: .
+        shell: pwsh
+        run: ./scripts/fetch-aria2c.ps1
       - name: Ensure frontend dist exists for Tauri config
         working-directory: desktop
         run: mkdir -p dist && touch dist/index.html

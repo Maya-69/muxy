@@ -72,6 +72,10 @@ Muxy wraps proven open-source software rather than reinventing core infrastructu
 - **Optional CLI tools**: `ffmpeg`, `ffprobe`, `tailscale`, `zrok`.
 
 ```bash
+# Fetch built-in aria2c sidecar (Windows / Linux) — runs automatically in CI & releases
+./scripts/fetch-aria2c.ps1   # Windows PowerShell
+./scripts/fetch-aria2c.sh    # Linux
+
 # Desktop frontend dev
 cd desktop && npm install && npm run dev
 
@@ -83,6 +87,10 @@ cd android && ./gradlew assembleDebug
 ```
 
 ---
+
+## Third-Party Bundled Tools
+
+Desktop releases bundle an unmodified [aria2](https://github.com/aria2/aria2) (`aria2c` 1.37.0, GPLv2+) sidecar binary for resumable multi-connection HTTP transfers.
 
 ## Versioning & Commits
 

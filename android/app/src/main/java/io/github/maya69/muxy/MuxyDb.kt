@@ -8,7 +8,7 @@ import android.os.Build
 import org.json.JSONArray
 import java.util.UUID
 
-class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 3) {
+class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 4) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -111,6 +111,9 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
         if (oldVersion < 3) {
             createTransferTables(db)
         }
+        if (oldVersion < 4) {
+            ensureDirectionColumn(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -118,6 +121,14 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
         if (!db.isReadOnly) {
             createWatchProgressTable(db)
             createTransferTables(db)
+            ensureDirectionColumn(db)
+        }
+    }
+
+    private fun ensureDirectionColumn(db: SQLiteDatabase) {
+        try {
+            db.execSQL("ALTER TABLE transfer_jobs ADD COLUMN direction TEXT NOT NULL DEFAULT 'download'")
+        } catch (_: Exception) {
         }
     }
 
@@ -146,7 +157,8 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                 error TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                concurrency INTEGER NOT NULL DEFAULT 2
+                concurrency INTEGER NOT NULL DEFAULT 2,
+                direction TEXT NOT NULL DEFAULT 'download'
             )
             """.trimIndent()
         )
@@ -618,15 +630,58 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                 id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
                 dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
                 downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
-                updated_at_ms, concurrency
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                updated_at_ms, concurrency, direction
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent(),
             arrayOf<Any?>(
                 job.id, job.itemId, job.canonicalKey, job.peerId, job.peerName,
                 job.fileName, job.title, job.category.wire, job.destPath, job.partPath,
                 job.totalBytes, job.chunkSize, job.totalChunks, job.completedChunks,
                 job.downloadedBytes, job.speedBps, job.etaSeconds, job.status.wire,
-                job.error, job.createdAtMs, job.updatedAtMs, job.concurrency
+                job.error, job.createdAtMs, job.updatedAtMs, job.concurrency, job.direction
+            )
+        )
+    }
+
+    fun upsertUploadJob(
+        peerId: String,
+        peerName: String,
+        transferId: String,
+        itemId: String,
+        title: String,
+        fileName: String,
+        totalBytes: Long,
+        transferredBytes: Long,
+        speedBps: Long,
+        etaSeconds: Long?,
+        status: TransferStatus,
+        concurrency: Int
+    ) {
+        val rowId = "up-$peerId-$transferId"
+        val now = System.currentTimeMillis()
+        val safeDone = transferredBytes.coerceIn(0L, totalBytes.coerceAtLeast(transferredBytes))
+        writableDatabase.execSQL(
+            """
+            INSERT INTO transfer_jobs (
+                id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
+                dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
+                downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
+                updated_at_ms, concurrency, direction
+            ) VALUES (?, ?, '', ?, ?, ?, ?, 'personal', '', '', ?, 4194304, 0, 0, ?, ?, ?, ?, NULL, ?, ?, ?, 'upload')
+            ON CONFLICT(id) DO UPDATE SET
+                peer_name=excluded.peer_name,
+                total_bytes=CASE WHEN excluded.total_bytes > 0 THEN excluded.total_bytes ELSE transfer_jobs.total_bytes END,
+                downloaded_bytes=excluded.downloaded_bytes,
+                speed_bps=excluded.speed_bps,
+                eta_seconds=excluded.eta_seconds,
+                status=excluded.status,
+                concurrency=excluded.concurrency,
+                updated_at_ms=excluded.updated_at_ms
+            """.trimIndent(),
+            arrayOf<Any?>(
+                rowId, itemId, peerId, peerName, fileName, title,
+                totalBytes, safeDone, speedBps, etaSeconds, status.wire,
+                now, now, concurrency.coerceAtLeast(1)
             )
         )
     }
@@ -720,7 +775,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
 
     fun recoverInterruptedTransfers() {
         writableDatabase.execSQL(
-            "UPDATE transfer_jobs SET status='paused', speed_bps=0, eta_seconds=NULL, updated_at_ms=? WHERE status IN ('queued', 'running', 'verifying')",
+            "UPDATE transfer_jobs SET status='paused', speed_bps=0, eta_seconds=NULL, updated_at_ms=? WHERE direction='download' AND status IN ('queued', 'running', 'verifying')",
             arrayOf<Any>(System.currentTimeMillis())
         )
     }
@@ -735,8 +790,8 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             SELECT id, item_id, canonical_key, peer_id, peer_name, file_name, title, category,
                    dest_path, part_path, total_bytes, chunk_size, total_chunks, completed_chunks,
                    downloaded_bytes, speed_bps, eta_seconds, status, error, created_at_ms,
-                   updated_at_ms, concurrency
-            FROM transfer_jobs ORDER BY created_at_ms DESC
+                   updated_at_ms, concurrency, direction
+            FROM transfer_jobs ORDER BY updated_at_ms DESC
             """.trimIndent(),
             null
         ).use { c ->
@@ -764,7 +819,8 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                         error = if (c.isNull(18)) null else c.getString(18),
                         createdAtMs = c.getLong(19),
                         updatedAtMs = c.getLong(20),
-                        concurrency = c.getInt(21)
+                        concurrency = c.getInt(21),
+                        direction = if (c.isNull(22)) "download" else c.getString(22)
                     )
                 )
             }

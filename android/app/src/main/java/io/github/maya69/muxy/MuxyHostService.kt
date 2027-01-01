@@ -87,55 +87,27 @@ class MuxyHostService : Service() {
         var lastError: String? = null
         private val activeUploads = ConcurrentHashMap<String, TransferJob>()
 
-        fun recordUpload(peerId: String, peerName: String, body: JSONObject) {
+        fun recordUpload(db: MuxyDb, peerId: String, peerName: String, body: JSONObject) {
             val transferId = body.optString("transferId", "").ifBlank { return }
-            val key = "$peerId::$transferId"
             val status = TransferStatus.fromWire(body.optString("status", "running"))
-            if (status == TransferStatus.CANCELLED) {
-                activeUploads.remove(key)
-                return
-            }
-            val now = System.currentTimeMillis()
             val total = body.optLong("totalBytes", 0L).coerceAtLeast(0L)
             val transferred = body.optLong("transferredBytes", 0L).coerceIn(0L, total.coerceAtLeast(0L))
-            activeUploads[key] = TransferJob(
-                id = "up-$transferId",
-                itemId = body.optString("itemId", ""),
-                canonicalKey = "",
+            val eta = if (body.has("etaSeconds") && !body.isNull("etaSeconds")) body.optLong("etaSeconds") else null
+            // Persist directly in SQLite so uploads stay visible when paused, failed, sending, or completed!
+            db.upsertUploadJob(
                 peerId = peerId,
                 peerName = peerName,
-                fileName = body.optString("fileName", ""),
+                transferId = transferId,
+                itemId = body.optString("itemId", ""),
                 title = body.optString("title", "Transfer"),
-                category = FolderCategory.PERSONAL,
-                destPath = "",
-                partPath = "",
+                fileName = body.optString("fileName", ""),
                 totalBytes = total,
-                chunkSize = MuxyTransferHelpers.DEFAULT_CHUNK_SIZE,
-                totalChunks = 0,
-                completedChunks = 0,
-                downloadedBytes = transferred,
+                transferredBytes = transferred,
                 speedBps = body.optLong("speedBps", 0L).coerceAtLeast(0L),
-                etaSeconds = if (body.has("etaSeconds") && !body.isNull("etaSeconds")) body.optLong("etaSeconds") else null,
+                etaSeconds = eta,
                 status = status,
-                error = null,
-                createdAtMs = now,
-                updatedAtMs = now,
-                concurrency = body.optInt("concurrency", 1).coerceAtLeast(1),
-                direction = "upload"
+                concurrency = body.optInt("concurrency", 1).coerceAtLeast(1)
             )
-        }
-
-        fun listActiveUploads(): List<TransferJob> {
-            val now = System.currentTimeMillis()
-            activeUploads.entries.removeIf { (_, job) ->
-                val age = now - job.updatedAtMs
-                when (job.status) {
-                    TransferStatus.COMPLETED -> age > 30_000L
-                    TransferStatus.PAUSED, TransferStatus.FAILED -> age > 120_000L
-                    else -> age > UPLOAD_TTL_MS
-                }
-            }
-            return activeUploads.values.sortedByDescending { it.updatedAtMs }
         }
 
         fun startSafely(context: Context): Boolean = try {
@@ -384,7 +356,7 @@ private class EmbeddedMuxyServer(
                 val files = HashMap<String, String>()
                 session.parseBody(files)
                 val body = JSONObject(files["postData"] ?: "{}")
-                MuxyHostService.recordUpload(peer.id, peer.name, body)
+                MuxyHostService.recordUpload(db, peer.id, peer.name, body)
                 newFixedLengthResponse(Response.Status.NO_CONTENT, "text/plain", "")
             }
 
