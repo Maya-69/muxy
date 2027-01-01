@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::models::{
     now_ms, CatalogDelta, DeviceInfo, HeartbeatPayload, PairChallengeRequest, PairChallengeResponse,
-    Platform, DEFAULT_PORT,
+    Platform, WatchProgress, DEFAULT_PORT,
 };
 use std::net::UdpSocket;
 use std::process::Command;
@@ -167,6 +167,22 @@ pub async fn sync_single_peer(
                             }
                             if delta.cursor_ms > cursor_ms {
                                 let _ = db.set_peer_cursor(peer_id, delta.cursor_ms);
+                            }
+                        }
+                    }
+                }
+                // Sync watch progress via Last-Write-Wins
+                if let Ok(local_progress) = db.all_progress() {
+                    if let Ok(prog_resp) = client
+                        .post(format!("{base}/api/v1/progress/sync"))
+                        .bearer_auth(auth_token)
+                        .json(&local_progress)
+                        .send()
+                        .await
+                    {
+                        if prog_resp.status().is_success() {
+                            if let Ok(merged) = prog_resp.json::<Vec<WatchProgress>>().await {
+                                let _ = db.merge_progress_lww(&merged);
                             }
                         }
                     }

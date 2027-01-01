@@ -1,17 +1,26 @@
 use crate::db::Database;
+use crate::media::{
+    content_type_for_path, find_sidecar_subtitles, parse_byte_range, safe_resolve_path,
+    subtitle_to_vtt,
+};
 use crate::models::{
     now_ms, ApiError, CatalogDelta, DeviceInfo, HealthResponse, HeartbeatPayload,
-    PairChallengeRequest, PairChallengeResponse, Platform, SharedFolder, PROTOCOL_VERSION,
+    PairChallengeRequest, PairChallengeResponse, Platform, SharedFolder, WatchProgress,
+    PROTOCOL_VERSION,
 };
 use crate::net::local_addresses;
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rand::RngCore;
 use serde::Deserialize;
+use std::io::SeekFrom;
 use std::sync::Arc;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Clone)]
@@ -26,6 +35,12 @@ struct CatalogQuery {
     since: i64,
 }
 
+#[derive(Deserialize)]
+struct AuthQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
 fn error_response(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> Response {
     (
         status,
@@ -34,13 +49,27 @@ fn error_response(status: StatusCode, code: &str, message: &str, hint: Option<&s
         .into_response()
 }
 
-fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get("authorization")?.to_str().ok()?;
-    raw.strip_prefix("Bearer ").map(str::trim)
+fn extract_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
+    if let Some(raw) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = raw.strip_prefix("Bearer ").map(str::trim) {
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    query_token.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<DeviceInfo, Response> {
-    let token = extract_bearer(headers).ok_or_else(|| {
+    authorize_with_query(state, headers, None)
+}
+
+fn authorize_with_query(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers, query_token).ok_or_else(|| {
         error_response(
             StatusCode::UNAUTHORIZED,
             "AUTH_EXPIRED",
@@ -48,6 +77,22 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<DeviceInfo, Respon
             Some("Re-pair this device using a 6-digit PIN or QR code."),
         )
     })?;
+
+    // Allow the desktop app's own loopback `<video>` / `mpv` player via local_stream_token
+    if token == state.db.local_stream_token() {
+        let id = state.db.get_identity(state.port);
+        return Ok(DeviceInfo {
+            id: id.device_id,
+            name: id.device_name,
+            platform: Platform::current(),
+            online: true,
+            last_seen_ms: now_ms(),
+            addresses: Vec::new(),
+            can_host: true,
+            version: env!("CARGO_PKG_VERSION").into(),
+        });
+    }
+
     match state.db.find_peer_by_token(token) {
         Ok(Some(peer)) => Ok(peer),
         _ => Err(error_response(
@@ -194,11 +239,222 @@ async fn catalog_handler(
     }
 }
 
+async fn stream_handler(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_with_query(&state, &headers, query.token.as_deref()) {
+        return resp;
+    }
+
+    let id = state.db.get_identity(state.port);
+    let (item, folder_root) = match state.db.resolve_local_item(&id.device_id, &item_id) {
+        Ok(Some(v)) => v,
+        _ => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "ITEM_NOT_FOUND",
+                "Media item not found on this device.",
+                Some("Rescan shared folders if the file was moved or renamed."),
+            );
+        }
+    };
+
+    let full_path = match safe_resolve_path(&folder_root, &item.relative_path) {
+        Some(p) if p.is_file() => p,
+        _ => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "ITEM_NOT_FOUND",
+                "Source file is missing or inaccessible.",
+                None,
+            );
+        }
+    };
+
+    let mut file = match File::open(&full_path).await {
+        Ok(f) => f,
+        Err(err) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "PERMISSION_DENIED",
+                &format!("Cannot open media file: {err}"),
+                None,
+            );
+        }
+    };
+
+    let total_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(err) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", &err.to_string(), None);
+        }
+    };
+
+    let mime = content_type_for_path(&full_path);
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+
+    let (status, start, end) = match range_header {
+        Some(raw) => match parse_byte_range(raw, total_len) {
+            Ok((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            Err(_) => {
+                let mut resp = error_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "INVALID_RANGE",
+                    "Requested byte range is outside file bounds.",
+                    None,
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return resp;
+            }
+        },
+        None => (StatusCode::OK, 0, total_len.saturating_sub(1)),
+    };
+
+    let length = if total_len == 0 { 0 } else { end - start + 1 };
+    if start > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", &err.to_string(), None);
+        }
+    }
+
+    // Cap single buffered chunk on tests/small requests while keeping high throughput via Take stream
+    let limited = file.take(length);
+    let body = Body::from_stream(StreamAdapter {
+        file: limited,
+        buf_size: 256 * 1024,
+    });
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&length.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+    }
+    resp
+}
+
+/// Lightweight zero-extra-crate async reader -> axum Stream adapter using 256 KiB buffers.
+struct StreamAdapter<R> {
+    file: R,
+    buf_size: usize,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin + Send + 'static> futures_stream_compat::Stream
+    for StreamAdapter<R>
+{
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let mut buf = vec![0u8; self.buf_size];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        match std::pin::Pin::new(&mut self.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    std::task::Poll::Ready(None)
+                } else {
+                    std::task::Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(filled))))
+                }
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+use axum::body::HttpBody;
+mod futures_stream_compat {
+    pub use futures_core::Stream;
+}
+
+async fn subtitles_list_handler(
+    State(state): State<AppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_with_query(&state, &headers, query.token.as_deref()) {
+        return resp;
+    }
+    let id = state.db.get_identity(state.port);
+    let Some((item, folder_root)) = state.db.resolve_local_item(&id.device_id, &item_id).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found.", None);
+    };
+    let Some(path) = safe_resolve_path(&folder_root, &item.relative_path) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "File missing.", None);
+    };
+    Json(find_sidecar_subtitles(&path)).into_response()
+}
+
+async fn subtitle_vtt_handler(
+    State(state): State<AppState>,
+    AxumPath((item_id, sub_id)): AxumPath<(String, String)>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_with_query(&state, &headers, query.token.as_deref()) {
+        return resp;
+    }
+    let id = state.db.get_identity(state.port);
+    let Some((item, folder_root)) = state.db.resolve_local_item(&id.device_id, &item_id).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found.", None);
+    };
+    let Some(path) = safe_resolve_path(&folder_root, &item.relative_path) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "File missing.", None);
+    };
+    let Some(track) = find_sidecar_subtitles(&path).into_iter().find(|t| t.id == sub_id) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Subtitle track not found.", None);
+    };
+    match subtitle_to_vtt(std::path::Path::new(&track.path)) {
+        Ok(vtt) => {
+            let mut resp = vtt.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/vtt; charset=utf-8"),
+            );
+            resp
+        }
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "SUBTITLE_ERROR", &err, None),
+    }
+}
+
+async fn progress_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(incoming): Json<Vec<WatchProgress>>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    match state.db.merge_progress_lww(&incoming) {
+        Ok(merged) => Json(merged).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", &err.to_string(), None),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
+
+    let _ = std::marker::PhantomData::<fn() -> Body>;
+    fn _check<B: HttpBody>() {}
 
     Router::new()
         .route("/api/v1/health", get(health_handler))
@@ -207,6 +463,108 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/heartbeat", post(heartbeat_handler))
         .route("/api/v1/folders", get(folders_handler))
         .route("/api/v1/catalog", get(catalog_handler))
+        .route("/api/v1/stream/:item_id", get(stream_handler))
+        .route("/api/v1/subtitles/:item_id", get(subtitles_list_handler))
+        .route("/api/v1/subtitles/:item_id/:sub_id", get(subtitle_vtt_handler))
+        .route("/api/v1/progress/sync", post(progress_sync_handler))
         .layer(cors)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{FolderCategory, MediaItem};
+
+    #[tokio::test]
+    async fn streams_exact_byte_ranges_and_enforces_auth() {
+        let dir = std::env::temp_dir().join(format!("muxy_stream_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("clip.mp4");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let id = db.get_identity(0);
+        let folder = db
+            .add_folder("Clips", &dir.to_string_lossy(), FolderCategory::Personal)
+            .unwrap();
+        let item = MediaItem {
+            id: "vid-1".into(),
+            canonical_key: "hash:vid1".into(),
+            folder_id: folder.id,
+            relative_path: "clip.mp4".into(),
+            title: "Clip".into(),
+            category: FolderCategory::Personal,
+            size_bytes: payload.len() as i64,
+            mtime_ms: 1,
+            fast_hash: "vid1".into(),
+            container: Some("mp4".into()),
+            updated_at_ms: now_ms(),
+        };
+        db.apply_scan_changes(&id.device_id, &[item], &[]).unwrap();
+
+        let token = db.local_stream_token();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = build_router(AppState { db: db.clone(), port });
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. Missing token -> 401
+        let unauth = client.get(format!("{base}/api/v1/stream/vid-1")).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Partial byte range via query token -> 206 byte-exact match
+        let range_resp = client
+            .get(format!("{base}/api/v1/stream/vid-1?token={token}"))
+            .header("Range", "bytes=100-299")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get("content-range").unwrap().to_str().unwrap(),
+            "bytes 100-299/1024"
+        );
+        let body = range_resp.bytes().await.unwrap();
+        assert_eq!(&body[..], &payload[100..300]);
+
+        // 3. Invalid range -> 416
+        let bad_range = client
+            .get(format!("{base}/api/v1/stream/vid-1?token={token}"))
+            .header("Range", "bytes=5000-6000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_range.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 4. Progress sync round-trip
+        let p = WatchProgress {
+            canonical_key: "hash:vid1".into(),
+            position_ms: 12_345,
+            duration_ms: 60_000,
+            watched: false,
+            updated_at_ms: now_ms(),
+            updated_by_device_id: "peer-x".into(),
+        };
+        let sync_resp = client
+            .post(format!("{base}/api/v1/progress/sync"))
+            .bearer_auth(&token)
+            .json(&vec![p])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_resp.status(), reqwest::StatusCode::OK);
+        let synced: Vec<WatchProgress> = sync_resp.json().await.unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].position_ms, 12_345);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

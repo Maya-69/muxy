@@ -1856,6 +1856,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
  "blake3",
+ "futures-core",
  "hex",
  "rand 0.8.8",
  "reqwest 0.12.28",

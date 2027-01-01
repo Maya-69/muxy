@@ -1,6 +1,6 @@
 use crate::models::{
     now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity, MediaItem,
-    Platform, SharedFolder, StoredPeer, DEFAULT_PORT,
+    Platform, SharedFolder, StoredPeer, WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -73,6 +73,15 @@ impl Database {
                 expires_at_ms INTEGER NOT NULL,
                 used INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS watch_progress (
+                canonical_key TEXT PRIMARY KEY,
+                position_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                watched INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                updated_by_device_id TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -127,7 +136,28 @@ impl Database {
                 params![dl],
             )?;
         }
+
+        let local_tok_exists: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='local_stream_token'", [], |r| r.get(0))
+            .optional()?;
+        if local_tok_exists.is_none() {
+            let tok = format!("loc-{}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('local_stream_token', ?1)",
+                params![tok],
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn local_stream_token(&self) -> String {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key='local_stream_token'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default()
     }
 
     pub fn get_identity(&self, port: u16) -> LocalIdentity {
@@ -336,9 +366,11 @@ impl Database {
             "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
                     i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
                     i.owner_device_id,
-                    p.name, p.platform, p.online, p.last_seen_ms
+                    p.name, p.platform, p.online, p.last_seen_ms,
+                    w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id
              FROM items i
              LEFT JOIN peers p ON p.id = i.owner_device_id
+             LEFT JOIN watch_progress w ON w.canonical_key = i.canonical_key
              WHERE i.deleted = 0
              ORDER BY i.title COLLATE NOCASE ASC",
         )?;
@@ -351,11 +383,21 @@ impl Database {
             let p_plat: Option<String> = r.get(13)?;
             let p_online: Option<i64> = r.get(14)?;
             let p_seen: Option<i64> = r.get(15)?;
+            let canonical_key: String = r.get(1)?;
+            let prog_pos: Option<i64> = r.get(16)?;
+            let progress = prog_pos.map(|position_ms| WatchProgress {
+                canonical_key: canonical_key.clone(),
+                position_ms,
+                duration_ms: r.get(17).unwrap_or(0),
+                watched: r.get::<_, i64>(18).unwrap_or(0) != 0,
+                updated_at_ms: r.get(19).unwrap_or(0),
+                updated_by_device_id: r.get(20).unwrap_or_default(),
+            });
 
             Ok(CatalogEntry {
                 item: MediaItem {
                     id: r.get(0)?,
-                    canonical_key: r.get(1)?,
+                    canonical_key,
                     folder_id: r.get(2)?,
                     relative_path: r.get(3)?,
                     title: r.get(4)?,
@@ -388,6 +430,7 @@ impl Database {
                     p_seen.unwrap_or(0)
                 },
                 is_local,
+                progress,
             })
         })?;
         rows.collect()
@@ -552,8 +595,132 @@ impl Database {
         Ok(())
     }
 
+    pub fn resolve_local_item(&self, local_device_id: &str, item_id: &str) -> rusqlite::Result<Option<(MediaItem, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms, f.path
+             FROM items i
+             INNER JOIN folders f ON f.id = i.folder_id
+             WHERE i.id=?1 AND i.owner_device_id=?2 AND i.deleted=0",
+            params![item_id, local_device_id],
+            |r| {
+                let cat: String = r.get(5)?;
+                Ok((
+                    MediaItem {
+                        id: r.get(0)?,
+                        canonical_key: r.get(1)?,
+                        folder_id: r.get(2)?,
+                        relative_path: r.get(3)?,
+                        title: r.get(4)?,
+                        category: FolderCategory::from_str_lossy(&cat),
+                        size_bytes: r.get(6)?,
+                        mtime_ms: r.get(7)?,
+                        fast_hash: r.get(8)?,
+                        container: r.get(9)?,
+                        updated_at_ms: r.get(10)?,
+                    },
+                    r.get::<_, String>(11)?,
+                ))
+            },
+        )
+        .optional()
+    }
+
+    pub fn find_peer_by_id(&self, peer_id: &str) -> rusqlite::Result<Option<StoredPeer>> {
+        Ok(self.list_peers()?.into_iter().find(|p| p.info.id == peer_id))
+    }
+
+    pub fn get_progress(&self, canonical_key: &str) -> rusqlite::Result<Option<WatchProgress>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id
+             FROM watch_progress WHERE canonical_key=?1",
+            params![canonical_key],
+            |r| {
+                Ok(WatchProgress {
+                    canonical_key: r.get(0)?,
+                    position_ms: r.get(1)?,
+                    duration_ms: r.get(2)?,
+                    watched: r.get::<_, i64>(3)? != 0,
+                    updated_at_ms: r.get(4)?,
+                    updated_by_device_id: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn all_progress(&self) -> rusqlite::Result<Vec<WatchProgress>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id
+             FROM watch_progress ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WatchProgress {
+                canonical_key: r.get(0)?,
+                position_ms: r.get(1)?,
+                duration_ms: r.get(2)?,
+                watched: r.get::<_, i64>(3)? != 0,
+                updated_at_ms: r.get(4)?,
+                updated_by_device_id: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Last-Write-Wins (LWW) upsert: incoming record wins if its `updated_at_ms` is strictly
+    /// newer, or equal with a lexicographically higher `updated_by_device_id`.
+    pub fn upsert_progress_lww(&self, incoming: &WatchProgress) -> rusqlite::Result<bool> {
+        let existing = self.get_progress(&incoming.canonical_key)?;
+        let should_apply = match existing {
+            None => true,
+            Some(ref cur) => lww_wins(incoming, cur),
+        };
+        if !should_apply {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO watch_progress (canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(canonical_key) DO UPDATE SET
+                position_ms=excluded.position_ms,
+                duration_ms=excluded.duration_ms,
+                watched=excluded.watched,
+                updated_at_ms=excluded.updated_at_ms,
+                updated_by_device_id=excluded.updated_by_device_id",
+            params![
+                incoming.canonical_key,
+                incoming.position_ms,
+                incoming.duration_ms,
+                if incoming.watched { 1 } else { 0 },
+                incoming.updated_at_ms,
+                incoming.updated_by_device_id,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn merge_progress_lww(&self, incoming: &[WatchProgress]) -> rusqlite::Result<Vec<WatchProgress>> {
+        for rec in incoming {
+            self.upsert_progress_lww(rec)?;
+        }
+        self.all_progress()
+    }
+
+    #[allow(dead_code)]
     pub fn default_port() -> u16 {
         DEFAULT_PORT
+    }
+}
+
+pub fn lww_wins(incoming: &WatchProgress, current: &WatchProgress) -> bool {
+    if incoming.updated_at_ms != current.updated_at_ms {
+        incoming.updated_at_ms > current.updated_at_ms
+    } else {
+        incoming.updated_by_device_id > current.updated_by_device_id
     }
 }
 
@@ -617,5 +784,44 @@ mod tests {
         assert_eq!(catalog.len(), 1);
         assert!(!catalog[0].online);
         assert_eq!(catalog[0].device_name, "Linux Box");
+    }
+
+    #[test]
+    fn lww_progress_resolves_conflicts_deterministically() {
+        let db = Database::open_in_memory().unwrap();
+        let older = WatchProgress {
+            canonical_key: "hash:movie1".into(),
+            position_ms: 10_000,
+            duration_ms: 100_000,
+            watched: false,
+            updated_at_ms: 1_000,
+            updated_by_device_id: "dev-a".into(),
+        };
+        let newer = WatchProgress {
+            position_ms: 45_000,
+            updated_at_ms: 2_000,
+            updated_by_device_id: "dev-b".into(),
+            ..older.clone()
+        };
+        let stale_retry = WatchProgress {
+            position_ms: 5_000,
+            updated_at_ms: 1_500,
+            updated_by_device_id: "dev-z".into(),
+            ..older.clone()
+        };
+        let tie_winner = WatchProgress {
+            position_ms: 60_000,
+            updated_at_ms: 2_000,
+            updated_by_device_id: "dev-c".into(),
+            ..older.clone()
+        };
+
+        assert!(db.upsert_progress_lww(&older).unwrap());
+        assert!(db.upsert_progress_lww(&newer).unwrap());
+        assert!(!db.upsert_progress_lww(&stale_retry).unwrap());
+        assert_eq!(db.get_progress("hash:movie1").unwrap().unwrap().position_ms, 45_000);
+
+        assert!(db.upsert_progress_lww(&tie_winner).unwrap());
+        assert_eq!(db.get_progress("hash:movie1").unwrap().unwrap().position_ms, 60_000);
     }
 }

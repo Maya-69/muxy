@@ -176,6 +176,8 @@ pub struct CatalogEntry {
     pub online: bool,
     pub last_seen_ms: i64,
     pub is_local: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<WatchProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +237,41 @@ pub struct ScanReport {
     pub removed: usize,
     pub duration_ms: i64,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchProgress {
+    pub canonical_key: String,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub watched: bool,
+    pub updated_at_ms: i64,
+    pub updated_by_device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleTrack {
+    pub id: String,
+    pub label: String,
+    pub format: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackSource {
+    pub item_id: String,
+    pub canonical_key: String,
+    pub title: String,
+    pub stream_url: String,
+    pub subtitles: Vec<SubtitleTrack>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub is_local: bool,
+    pub device_name: String,
+    pub available_external_players: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

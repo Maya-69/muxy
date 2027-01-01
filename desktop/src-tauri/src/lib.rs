@@ -1,15 +1,21 @@
 mod db;
+mod media;
 mod models;
 mod net;
 mod scanner;
 mod server;
 
 use db::Database;
+use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_external_player, safe_resolve_path};
 use models::{
     now_ms, CatalogEntry, DeviceInfo, FolderCategory, NodeStatus, PairingSession, Platform,
-    ScanReport, SharedFolder, DEFAULT_PORT, PROTOCOL_VERSION,
+    PlaybackSource, ScanReport, SharedFolder, SubtitleTrack, WatchProgress, DEFAULT_PORT,
+    PROTOCOL_VERSION,
 };
-use net::{detect_lan_ips, detect_tailscale_ip, local_addresses, pair_with_remote, ping_all_peers};
+use net::{
+    detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
+    ping_all_peers,
+};
 use rand::Rng;
 use server::{build_router, AppState};
 use std::net::SocketAddr;
@@ -195,6 +201,140 @@ fn set_device_name(core: State<'_, ManagedCore>, name: String) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn get_playback_source(
+    core: State<'_, ManagedCore>,
+    item_id: String,
+    device_id: String,
+) -> Result<PlaybackSource, String> {
+    let identity = core.db.get_identity(core.port);
+    let players = detect_external_players();
+
+    if device_id == identity.device_id {
+        let (item, folder_root) = core
+            .db
+            .resolve_local_item(&identity.device_id, &item_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "ITEM_NOT_FOUND: Item no longer exists locally.".to_string())?;
+        let full = safe_resolve_path(&folder_root, &item.relative_path)
+            .ok_or_else(|| "ITEM_NOT_FOUND: File path is invalid.".to_string())?;
+        let token = core.db.local_stream_token();
+        let stream_url = format!(
+            "http://127.0.0.1:{}/api/v1/stream/{}?token={token}",
+            core.port, item.id
+        );
+        let subtitles = find_sidecar_subtitles(&full);
+        let prog = core
+            .db
+            .get_progress(&item.canonical_key)
+            .map_err(|e| e.to_string())?;
+        return Ok(PlaybackSource {
+            item_id: item.id,
+            canonical_key: item.canonical_key,
+            title: item.title,
+            stream_url,
+            subtitles,
+            position_ms: prog.as_ref().map(|p| p.position_ms).unwrap_or(0),
+            duration_ms: prog.as_ref().map(|p| p.duration_ms).unwrap_or(0),
+            is_local: true,
+            device_name: identity.device_name,
+            available_external_players: players,
+        });
+    }
+
+    // Remote peer playback source
+    let peer = core
+        .db
+        .find_peer_by_id(&device_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "DEVICE_OFFLINE: Remote device is not paired.".to_string())?;
+    if !peer.info.online {
+        return Err(format!(
+            "DEVICE_OFFLINE: {} is currently offline.",
+            peer.info.name
+        ));
+    }
+    let addr = peer
+        .info
+        .addresses
+        .first()
+        .ok_or_else(|| "DEVICE_OFFLINE: No reachable address for peer.".to_string())?;
+    let base = normalize_base_url(addr);
+    let stream_url = format!("{base}/api/v1/stream/{item_id}?token={}", peer.auth_token);
+
+    let entry = core
+        .db
+        .merged_catalog(&identity)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|e| e.item.id == item_id && e.device_id == device_id)
+        .ok_or_else(|| "ITEM_NOT_FOUND: Item not found in peer catalog.".to_string())?;
+
+    let subtitles: Vec<SubtitleTrack> = match net::http_client()
+        .get(format!("{base}/api/v1/subtitles/{item_id}?token={}", peer.auth_token))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let prog = core
+        .db
+        .get_progress(&entry.item.canonical_key)
+        .map_err(|e| e.to_string())?;
+
+    Ok(PlaybackSource {
+        item_id,
+        canonical_key: entry.item.canonical_key,
+        title: entry.item.title,
+        stream_url,
+        subtitles,
+        position_ms: prog.as_ref().map(|p| p.position_ms).unwrap_or(0),
+        duration_ms: prog.as_ref().map(|p| p.duration_ms).unwrap_or(0),
+        is_local: false,
+        device_name: peer.info.name,
+        available_external_players: players,
+    })
+}
+
+#[tauri::command]
+fn save_watch_progress(
+    core: State<'_, ManagedCore>,
+    canonical_key: String,
+    position_ms: i64,
+    duration_ms: i64,
+) -> Result<WatchProgress, String> {
+    let identity = core.db.get_identity(core.port);
+    let record = WatchProgress {
+        canonical_key,
+        position_ms: position_ms.max(0),
+        duration_ms: duration_ms.max(0),
+        watched: is_watched(position_ms.max(0), duration_ms.max(0)),
+        updated_at_ms: now_ms(),
+        updated_by_device_id: identity.device_id,
+    };
+    core.db
+        .upsert_progress_lww(&record)
+        .map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+#[tauri::command]
+fn open_external_player(
+    player: String,
+    stream_url: String,
+    start_ms: i64,
+    title: String,
+) -> Result<(), String> {
+    launch_external_player(&player, &stream_url, start_ms, &title)
+}
+
+#[tauri::command]
+fn get_local_stream_token(core: State<'_, ManagedCore>) -> String {
+    core.db.local_stream_token()
+}
+
 async fn start_peer_server(db: Arc<Database>, port: u16) {
     let state = AppState { db, port };
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -246,6 +386,10 @@ pub fn run() {
             remove_peer,
             ping_peers,
             set_device_name,
+            get_playback_source,
+            save_watch_progress,
+            open_external_player,
+            get_local_stream_token,
         ])
         .run(tauri::generate_context!())
         .expect("error while running muxy");
