@@ -4,6 +4,7 @@ import type {
   EnrichReport,
   FolderCategory,
   MetadataCandidate,
+  MpvState,
   MuxySettings,
   NodeStatus,
   PairingSession,
@@ -110,6 +111,11 @@ export const muxyApi = {
     }),
   clearMetadataMatch: (itemId: string) =>
     call<void>("clear_metadata_match", { itemId }),
+  mpvPlay: (itemId: string, deviceId: string) =>
+    call<MpvState>("mpv_play", { itemId, deviceId }),
+  mpvStatus: () => call<MpvState>("mpv_status"),
+  mpvCommand: (action: string, value?: unknown) =>
+    call<MpvState>("mpv_command", { action, value: value ?? null }),
   pickFolder: async (): Promise<string | null> => {
     if (!isTauri()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");

@@ -3,6 +3,7 @@ mod db;
 mod media;
 mod metadata;
 mod models;
+mod mpv;
 mod net;
 mod parser;
 mod scanner;
@@ -13,9 +14,10 @@ use db::Database;
 use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_external_player, safe_resolve_path};
 use models::{
     now_ms, CatalogEntry, DeviceInfo, EnrichReport, FolderCategory, MetadataCandidate,
-    MuxySettings, NodeStatus, PairingSession, Platform, PlaybackSource, ScanReport, SharedFolder,
-    SubtitleTrack, TransferJob, WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
+    MpvState, MuxySettings, NodeStatus, PairingSession, Platform, PlaybackSource, ScanReport,
+    SharedFolder, SubtitleTrack, TransferJob, WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
+use mpv::MpvController;
 use net::{
     detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
     ping_all_peers,
@@ -35,6 +37,7 @@ pub struct ManagedCore {
     pub db: Arc<Database>,
     pub port: u16,
     pub transfers: Arc<TransferManager>,
+    pub mpv: Arc<MpvController>,
     pub app_data_dir: PathBuf,
 }
 
@@ -437,6 +440,30 @@ fn open_external_player(
 }
 
 #[tauri::command]
+async fn mpv_play(
+    core: State<'_, ManagedCore>,
+    item_id: String,
+    device_id: String,
+) -> Result<MpvState, String> {
+    let source = get_playback_source(core.clone(), item_id, device_id).await?;
+    core.mpv.start(core.db.clone(), core.port, source)
+}
+
+#[tauri::command]
+fn mpv_status(core: State<'_, ManagedCore>) -> MpvState {
+    core.mpv.current_state()
+}
+
+#[tauri::command]
+fn mpv_command(
+    core: State<'_, ManagedCore>,
+    action: String,
+    value: Option<serde_json::Value>,
+) -> Result<MpvState, String> {
+    core.mpv.command(&core.db, core.port, &action, value)
+}
+
+#[tauri::command]
 fn get_local_stream_token(core: State<'_, ManagedCore>) -> String {
     core.db.local_stream_token()
 }
@@ -531,11 +558,13 @@ pub fn run() {
 
             let art_dir = metadata::artwork_dir(&app_data_dir);
             let _ = std::fs::create_dir_all(&art_dir);
+            let mpv_ctrl = Arc::new(MpvController::new(&app_data_dir));
 
             app.manage(ManagedCore {
                 db: db.clone(),
                 port,
                 transfers: transfers.clone(),
+                mpv: mpv_ctrl,
                 app_data_dir: app_data_dir.clone(),
             });
 
@@ -625,6 +654,9 @@ pub fn run() {
             get_playback_source,
             save_watch_progress,
             open_external_player,
+            mpv_play,
+            mpv_status,
+            mpv_command,
             get_local_stream_token,
             list_transfers,
             enqueue_transfer,

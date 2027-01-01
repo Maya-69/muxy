@@ -181,3 +181,41 @@ export interface MuxySettings {
   tmdbSource: string;
   ffmpegAvailable: boolean;
 }
+
+export interface MpvTrack {
+  id: number;
+  title: string;
+  lang?: string;
+  codec?: string;
+  selected: boolean;
+  external: boolean;
+}
+
+export interface MpvChapter {
+  index: number;
+  title: string;
+  timeSec: number;
+}
+
+export interface MpvState {
+  running: boolean;
+  mpvAvailable: boolean;
+  itemId?: string;
+  canonicalKey?: string;
+  title?: string;
+  deviceName?: string;
+  streamUrl?: string;
+  paused: boolean;
+  positionSec: number;
+  durationSec: number;
+  volume: number;
+  muted: boolean;
+  speed: number;
+  subDelay: number;
+  audioDelay: number;
+  hwdec: string;
+  audioTracks: MpvTrack[];
+  subTracks: MpvTrack[];
+  chapters: MpvChapter[];
+  error?: string;
+}

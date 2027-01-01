@@ -496,6 +496,85 @@ pub struct TransferJob {
     pub aria2_gid: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvTrack {
+    pub id: i64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvChapter {
+    pub index: usize,
+    pub title: String,
+    pub time_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvState {
+    pub running: bool,
+    pub mpv_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
+    pub paused: bool,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub sub_delay: f64,
+    pub audio_delay: f64,
+    pub hwdec: String,
+    pub audio_tracks: Vec<MpvTrack>,
+    pub sub_tracks: Vec<MpvTrack>,
+    pub chapters: Vec<MpvChapter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl MpvState {
+    pub fn idle() -> Self {
+        Self {
+            running: false,
+            mpv_available: false,
+            item_id: None,
+            canonical_key: None,
+            title: None,
+            device_name: None,
+            stream_url: None,
+            paused: false,
+            position_sec: 0.0,
+            duration_sec: 0.0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            sub_delay: 0.0,
+            audio_delay: 0.0,
+            hwdec: "auto-safe".into(),
+            audio_tracks: Vec::new(),
+            sub_tracks: Vec::new(),
+            chapters: Vec::new(),
+            error: None,
+        }
+    }
+}
+
 fn default_direction_download() -> String {
     "download".to_string()
 }

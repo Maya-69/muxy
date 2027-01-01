@@ -55,11 +55,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: .
         run: chmod +x scripts/fetch-aria2c.sh && ./scripts/fetch-aria2c.sh
-      - name: Fetch built-in aria2c sidecar (Windows)
+      - name: Fetch built-in aria2c & mpv sidecars (Windows)
         if: matrix.os == 'windows-latest'
         working-directory: .
         shell: pwsh
-        run: ./scripts/fetch-aria2c.ps1
+        run: ./scripts/fetch-aria2c.ps1; ./scripts/fetch-mpv.ps1
       - name: Ensure frontend dist exists for Tauri config
         working-directory: desktop
         run: mkdir -p dist && touch dist/index.html

@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/aria2c",
+      "binaries/mpv"
+    ]
+  }
+}

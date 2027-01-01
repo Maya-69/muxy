@@ -33,12 +33,14 @@ import {
   muxyApi,
 } from "./lib/api";
 import { FixMatchModal } from "./components/FixMatchModal";
+import { MpvControllerBar } from "./components/MpvControllerBar";
 import { VideoPlayerModal } from "./components/VideoPlayerModal";
 import type {
   CatalogEntry,
   DeviceInfo,
   EnrichReport,
   FolderCategory,
+  MpvState,
   MuxySettings,
   NodeStatus,
   PairingSession,
@@ -94,6 +96,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [scanReport, setScanReport] = useState<ScanReport | null>(null);
   const [activePlayback, setActivePlayback] = useState<PlaybackSource | null>(null);
+  const [mpvState, setMpvState] = useState<MpvState | null>(null);
   const [transfers, setTransfers] = useState<TransferJob[]>([]);
   const [selectedBatch, setSelectedBatch] = useState<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
@@ -339,10 +342,19 @@ export default function App() {
     if (!entry.online) return;
     setError(null);
     try {
-      const source = await muxyApi.getPlaybackSource(entry.id, entry.deviceId);
-      setActivePlayback(source);
-    } catch (err) {
-      setError(String(err));
+      // Prefer built-in mpv sidecar + JSON IPC (lossless Direct Play for MKV/HEVC/Opus/ASS!)
+      const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId);
+      setMpvState(mpv);
+      setActivePlayback(null);
+      setNotice(`Playing "${entry.title}" in mpv (GPU Direct Play · full audio/subtitle controls below).`);
+    } catch {
+      // Fallback cleanly to HTML5 + external VLC/ffplay launcher when mpv isn't installed
+      try {
+        const source = await muxyApi.getPlaybackSource(entry.id, entry.deviceId);
+        setActivePlayback(source);
+      } catch (err) {
+        setError(String(err));
+      }
     }
   };
 
@@ -1348,6 +1360,16 @@ export default function App() {
           source={activePlayback}
           onClose={() => setActivePlayback(null)}
           onProgressSaved={() => void refreshAll()}
+        />
+      )}
+
+      {mpvState?.running && (
+        <MpvControllerBar
+          initialState={mpvState}
+          onStopped={() => {
+            setMpvState(null);
+            void refreshAll();
+          }}
         />
       )}
 
