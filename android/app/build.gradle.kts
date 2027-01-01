@@ -52,8 +52,12 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.documentfile)
+    implementation(libs.nanohttpd)
+    implementation(libs.zxing.core)
+    implementation(libs.kotlinx.coroutines.android)
 
-    // Phase 1-2 will add: Ktor embedded server, Media3 ExoPlayer, dev.jdtech.mpv:libmpv, CameraX + ZXing
+    // Phase 2 will add: Media3 ExoPlayer + dev.jdtech.mpv:libmpv
 
     testImplementation(libs.junit)
 }

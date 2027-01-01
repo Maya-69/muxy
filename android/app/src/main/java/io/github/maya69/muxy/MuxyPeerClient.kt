@@ -1,0 +1,168 @@
+package io.github.maya69.muxy
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.URL
+
+object MuxyPeerClient {
+
+    fun localAddresses(port: Int = MuxyDefaults.DEFAULT_PORT): List<String> {
+        val tailscale = mutableListOf<String>()
+        val lan = mutableListOf<String>()
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                nif.inetAddresses.toList().forEach { addr ->
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: return@forEach
+                        if (ip.startsWith("100.")) tailscale.add("$ip:$port")
+                        else lan.add("$ip:$port")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return tailscale + lan
+    }
+
+    fun normalizeBaseUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        return when {
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.contains(':') -> "http://$trimmed"
+            else -> "http://$trimmed:${MuxyDefaults.DEFAULT_PORT}"
+        }
+    }
+
+    private fun request(
+        url: String,
+        method: String = "GET",
+        bearer: String? = null,
+        bodyJson: String? = null
+    ): Pair<Int, String> {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Accept", "application/json")
+            if (bearer != null) setRequestProperty("Authorization", "Bearer $bearer")
+            if (bodyJson != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
+            }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        conn.disconnect()
+        return code to text
+    }
+
+    fun pairWithRemote(db: MuxyDb, address: String, pin: String): Result<PeerDevice> = runCatching {
+        val base = normalizeBaseUrl(address)
+        val payload = JSONObject().apply {
+            put("pin", pin.trim())
+            put("peerDeviceId", db.deviceId())
+            put("peerDeviceName", db.deviceName())
+            put("peerPlatform", "android")
+            put("peerAddresses", JSONArray(localAddresses()))
+            put("peerPort", MuxyDefaults.DEFAULT_PORT)
+            put("peerVersion", BuildConfig.VERSION_NAME)
+        }.toString()
+
+        val (code, text) = request("$base/api/v1/pair/challenge", "POST", bodyJson = payload)
+        if (code !in 200..299) {
+            error("Pairing failed ($code): $text")
+        }
+        val json = JSONObject(text)
+        val dev = json.getJSONObject("device")
+        val token = json.getString("token")
+        val addrsJson = dev.optJSONArray("addresses") ?: JSONArray()
+        val addrs = mutableListOf<String>()
+        val hostPort = base.removePrefix("http://").removePrefix("https://")
+        addrs.add(hostPort)
+        for (i in 0 until addrsJson.length()) {
+            val a = addrsJson.getString(i)
+            if (!addrs.contains(a)) addrs.add(a)
+        }
+        val peer = PeerDevice(
+            id = dev.getString("id"),
+            name = dev.getString("name"),
+            platform = dev.optString("platform", "linux"),
+            addresses = addrs,
+            authToken = token,
+            online = true,
+            lastSeenMs = System.currentTimeMillis(),
+            version = dev.optString("version", BuildConfig.VERSION_NAME)
+        )
+        db.upsertPeer(peer)
+        syncPeer(db, peer)
+        peer
+    }
+
+    fun syncPeer(db: MuxyDb, peer: PeerDevice): Boolean {
+        val hb = JSONObject().apply {
+            put("deviceId", db.deviceId())
+            put("sentAtMs", System.currentTimeMillis())
+            put("catalogUpdatedAtMs", db.localCatalogUpdatedAt())
+        }.toString()
+
+        for (addr in peer.addresses) {
+            try {
+                val base = normalizeBaseUrl(addr)
+                val (hbCode, _) = request("$base/api/v1/heartbeat", "POST", peer.authToken, hb)
+                if (hbCode in 200..299) {
+                    db.setPeerStatus(peer.id, true, System.currentTimeMillis())
+                    val (catCode, catText) = request(
+                        "$base/api/v1/catalog?since=${peer.catalogCursorMs}",
+                        "GET",
+                        peer.authToken
+                    )
+                    if (catCode in 200..299) {
+                        val delta = JSONObject(catText)
+                        val cursor = delta.optLong("cursorMs", peer.catalogCursorMs)
+                        val itemsArr = delta.optJSONArray("items") ?: JSONArray()
+                        val items = mutableListOf<MediaItem>()
+                        for (i in 0 until itemsArr.length()) {
+                            val o = itemsArr.getJSONObject(i)
+                            items.add(
+                                MediaItem(
+                                    id = o.getString("id"),
+                                    canonicalKey = o.getString("canonicalKey"),
+                                    folderId = o.getString("folderId"),
+                                    relativePath = o.getString("relativePath"),
+                                    title = o.getString("title"),
+                                    category = FolderCategory.fromWire(o.optString("category", "personal")),
+                                    sizeBytes = o.getLong("sizeBytes"),
+                                    mtimeMs = o.getLong("mtimeMs"),
+                                    fastHash = o.getString("fastHash"),
+                                    container = if (o.has("container") && !o.isNull("container")) o.getString("container") else null,
+                                    updatedAtMs = o.getLong("updatedAtMs")
+                                )
+                            )
+                        }
+                        val delArr = delta.optJSONArray("deletedIds") ?: JSONArray()
+                        val deleted = (0 until delArr.length()).map { delArr.getString(it) }
+                        if (items.isNotEmpty() || deleted.isNotEmpty()) {
+                            db.upsertItems(peer.id, items, deleted)
+                        }
+                        if (cursor > peer.catalogCursorMs) {
+                            db.setPeerCursor(peer.id, cursor)
+                        }
+                    }
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        db.setPeerStatus(peer.id, false, null)
+        return false
+    }
+
+    fun syncAllPeers(db: MuxyDb) {
+        db.listPeers().forEach { syncPeer(db, it) }
+    }
+}
