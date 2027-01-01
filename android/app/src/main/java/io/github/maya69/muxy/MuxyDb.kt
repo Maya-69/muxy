@@ -78,6 +78,18 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watch_progress (
+                canonical_key TEXT PRIMARY KEY,
+                position_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                watched INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                updated_by_device_id TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
 
         val devId = "mx-${UUID.randomUUID().toString().replace("-", "")}"
         val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android Device" }
@@ -246,9 +258,11 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             """
             SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
-                   i.owner_device_id, p.name, p.platform, p.online, p.last_seen_ms
+                   i.owner_device_id, p.name, p.platform, p.online, p.last_seen_ms,
+                   w.position_ms, w.duration_ms, w.watched, w.updated_at_ms, w.updated_by_device_id
             FROM items i
             LEFT JOIN peers p ON p.id = i.owner_device_id
+            LEFT JOIN watch_progress w ON w.canonical_key = i.canonical_key
             WHERE i.deleted = 0
             ORDER BY i.title COLLATE NOCASE ASC
             """.trimIndent(),
@@ -257,11 +271,20 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             while (c.moveToNext()) {
                 val ownerId = c.getString(11)
                 val isLocal = ownerId == localId
+                val canonicalKey = c.getString(1)
+                val progress = if (c.isNull(16)) null else WatchProgress(
+                    canonicalKey = canonicalKey,
+                    positionMs = c.getLong(16),
+                    durationMs = c.getLong(17),
+                    watched = c.getInt(18) != 0,
+                    updatedAtMs = c.getLong(19),
+                    updatedByDeviceId = c.getString(20)
+                )
                 out.add(
                     CatalogEntry(
                         item = MediaItem(
                             id = c.getString(0),
-                            canonicalKey = c.getString(1),
+                            canonicalKey = canonicalKey,
                             folderId = c.getString(2),
                             relativePath = c.getString(3),
                             title = c.getString(4),
@@ -277,7 +300,8 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                         devicePlatform = if (isLocal) "android" else (c.getString(13) ?: "linux"),
                         online = if (isLocal) true else c.getInt(14) != 0,
                         lastSeenMs = if (isLocal) System.currentTimeMillis() else c.getLong(15),
-                        isLocal = isLocal
+                        isLocal = isLocal,
+                        progress = progress
                     )
                 )
             }
@@ -389,5 +413,116 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
     fun removePeer(peerId: String) {
         writableDatabase.execSQL("DELETE FROM items WHERE owner_device_id=?", arrayOf<Any>(peerId))
         writableDatabase.execSQL("DELETE FROM peers WHERE id=?", arrayOf<Any>(peerId))
+    }
+
+    fun findPeerById(peerId: String): PeerDevice? =
+        listPeers().firstOrNull { it.id == peerId }
+
+    fun findLocalItemWithFolder(itemId: String): Pair<MediaItem, SharedFolder>? {
+        readableDatabase.rawQuery(
+            """
+            SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                   i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
+                   f.label, f.path, f.category
+            FROM items i
+            INNER JOIN folders f ON f.id = i.folder_id
+            WHERE i.id=? AND i.owner_device_id=? AND i.deleted=0
+            """.trimIndent(),
+            arrayOf(itemId, deviceId())
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val item = MediaItem(
+                id = c.getString(0),
+                canonicalKey = c.getString(1),
+                folderId = c.getString(2),
+                relativePath = c.getString(3),
+                title = c.getString(4),
+                category = FolderCategory.fromWire(c.getString(5)),
+                sizeBytes = c.getLong(6),
+                mtimeMs = c.getLong(7),
+                fastHash = c.getString(8),
+                container = if (c.isNull(9)) null else c.getString(9),
+                updatedAtMs = c.getLong(10)
+            )
+            val folder = SharedFolder(
+                id = item.folderId,
+                label = c.getString(11),
+                path = c.getString(12),
+                category = FolderCategory.fromWire(c.getString(13))
+            )
+            return item to folder
+        }
+    }
+
+    fun getProgress(canonicalKey: String): WatchProgress? {
+        readableDatabase.rawQuery(
+            "SELECT canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id FROM watch_progress WHERE canonical_key=?",
+            arrayOf(canonicalKey)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return WatchProgress(
+                canonicalKey = c.getString(0),
+                positionMs = c.getLong(1),
+                durationMs = c.getLong(2),
+                watched = c.getInt(3) != 0,
+                updatedAtMs = c.getLong(4),
+                updatedByDeviceId = c.getString(5)
+            )
+        }
+    }
+
+    fun allProgress(): List<WatchProgress> {
+        val out = mutableListOf<WatchProgress>()
+        readableDatabase.rawQuery(
+            "SELECT canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id FROM watch_progress ORDER BY updated_at_ms DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    WatchProgress(
+                        canonicalKey = c.getString(0),
+                        positionMs = c.getLong(1),
+                        durationMs = c.getLong(2),
+                        watched = c.getInt(3) != 0,
+                        updatedAtMs = c.getLong(4),
+                        updatedByDeviceId = c.getString(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun upsertProgressLww(incoming: WatchProgress): Boolean {
+        val existing = getProgress(incoming.canonicalKey)
+        if (existing != null && !MuxyStreamHelpers.lwwWins(incoming, existing)) {
+            return false
+        }
+        writableDatabase.execSQL(
+            """
+            INSERT INTO watch_progress (canonical_key, position_ms, duration_ms, watched, updated_at_ms, updated_by_device_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(canonical_key) DO UPDATE SET
+                position_ms=excluded.position_ms,
+                duration_ms=excluded.duration_ms,
+                watched=excluded.watched,
+                updated_at_ms=excluded.updated_at_ms,
+                updated_by_device_id=excluded.updated_by_device_id
+            """.trimIndent(),
+            arrayOf<Any>(
+                incoming.canonicalKey,
+                incoming.positionMs,
+                incoming.durationMs,
+                if (incoming.watched) 1 else 0,
+                incoming.updatedAtMs,
+                incoming.updatedByDeviceId
+            )
+        )
+        return true
+    }
+
+    fun mergeProgressLww(incoming: List<WatchProgress>): List<WatchProgress> {
+        incoming.forEach { upsertProgressLww(it) }
+        return allProgress()
     }
 }

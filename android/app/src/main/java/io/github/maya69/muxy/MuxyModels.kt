@@ -44,6 +44,15 @@ data class MediaItem(
     val updatedAtMs: Long
 )
 
+data class WatchProgress(
+    val canonicalKey: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val watched: Boolean,
+    val updatedAtMs: Long,
+    val updatedByDeviceId: String
+)
+
 data class CatalogEntry(
     val item: MediaItem,
     val deviceId: String,
@@ -51,7 +60,8 @@ data class CatalogEntry(
     val devicePlatform: String,
     val online: Boolean,
     val lastSeenMs: Long,
-    val isLocal: Boolean
+    val isLocal: Boolean,
+    val progress: WatchProgress? = null
 )
 
 data class PeerDevice(

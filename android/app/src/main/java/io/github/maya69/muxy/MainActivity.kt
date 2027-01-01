@@ -186,6 +186,35 @@ private fun MuxyApp(db: MuxyDb) {
     var pairingSession by remember { mutableStateOf<PairingSession?>(null) }
     var remoteAddress by remember { mutableStateOf("") }
     var remotePin by remember { mutableStateOf("") }
+    var playingPair by remember { mutableStateOf<Pair<CatalogEntry, Uri>?>(null) }
+
+    fun openEntry(entry: CatalogEntry) {
+        if (!entry.online) {
+            statusText = "${entry.deviceName} is offline."
+            return
+        }
+        val uri: Uri? = if (entry.isLocal) {
+            val pair = db.findLocalItemWithFolder(entry.item.id) ?: return
+            var doc = DocumentFile.fromTreeUri(context, Uri.parse(pair.second.path))
+            val parts = pair.first.relativePath.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+            for (p in parts) {
+                doc = doc?.findFile(p)
+            }
+            doc?.uri
+        } else {
+            val peer = db.findPeerById(entry.deviceId)
+            val addr = peer?.addresses?.firstOrNull()
+            if (peer != null && addr != null) {
+                val base = MuxyPeerClient.normalizeBaseUrl(addr)
+                Uri.parse("$base/api/v1/stream/${entry.item.id}?token=${peer.authToken}")
+            } else null
+        }
+        if (uri != null) {
+            playingPair = entry to uri
+        } else {
+            statusText = "Could not resolve media stream for ${entry.item.title}."
+        }
+    }
 
     fun reload() {
         folders = db.listFolders()
@@ -277,11 +306,15 @@ private fun MuxyApp(db: MuxyDb) {
                     featured = catalog.firstOrNull(),
                     peerCount = peers.size,
                     onlineCount = peers.count { it.online },
+                    onWatchFeatured = { featured -> openEntry(featured) },
                     onOpenFolders = { tab = MuxyTab.FOLDERS },
                     onOpenDevices = { tab = MuxyTab.DEVICES }
                 )
 
-                MuxyTab.LIBRARY -> LibraryView(catalog = catalog)
+                MuxyTab.LIBRARY -> LibraryView(
+                    catalog = catalog,
+                    onPlay = { entry -> openEntry(entry) }
+                )
 
                 MuxyTab.FOLDERS -> FoldersView(
                     folders = folders,
@@ -398,6 +431,18 @@ private fun MuxyApp(db: MuxyDb) {
             }
         }
     }
+
+    playingPair?.let { (entry, uri) ->
+        MuxyPlayerOverlay(
+            entry = entry,
+            streamUri = uri,
+            db = db,
+            onClose = {
+                playingPair = null
+                reload()
+            }
+        )
+    }
 }
 
 @Composable
@@ -405,6 +450,7 @@ private fun HomeView(
     featured: CatalogEntry?,
     peerCount: Int,
     onlineCount: Int,
+    onWatchFeatured: (CatalogEntry) -> Unit,
     onOpenFolders: () -> Unit,
     onOpenDevices: () -> Unit
 ) {
@@ -460,13 +506,29 @@ private fun HomeView(
         Spacer(modifier = Modifier.height(16.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = onOpenDevices,
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = Obsidian, contentColor = Ice),
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) {
-                Text("Pair Device", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            if (featured != null) {
+                Button(
+                    onClick = { onWatchFeatured(featured) },
+                    enabled = featured.online,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian, contentColor = Ice),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    val label = if (!featured.online) "Offline"
+                    else if (featured.progress != null && !featured.progress.watched && featured.progress.positionMs > 5000L)
+                        "Resume ${MuxyStreamHelpers.formatDuration(featured.progress.positionMs)}"
+                    else "Watch"
+                    Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                Button(
+                    onClick = onOpenDevices,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian, contentColor = Ice),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text("Pair Device", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
             OutlinedButton(
                 onClick = onOpenFolders,
@@ -480,7 +542,10 @@ private fun HomeView(
 }
 
 @Composable
-private fun LibraryView(catalog: List<CatalogEntry>) {
+private fun LibraryView(
+    catalog: List<CatalogEntry>,
+    onPlay: (CatalogEntry) -> Unit
+) {
     if (catalog.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
@@ -503,6 +568,7 @@ private fun LibraryView(catalog: List<CatalogEntry>) {
                     .clip(RoundedCornerShape(20.dp))
                     .background(SlateCard)
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
+                    .clickable(enabled = entry.online) { onPlay(entry) }
             ) {
                 Box(
                     modifier = Modifier
@@ -532,6 +598,37 @@ private fun LibraryView(catalog: List<CatalogEntry>) {
                                 .background(Obsidian.copy(alpha = 0.85f))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
+                    }
+                    val prog = entry.progress
+                    if (prog != null && prog.watched) {
+                        Text(
+                            text = "Watched",
+                            color = Obsidian,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                                .clip(CircleShape)
+                                .background(OnlineGreen)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    } else if (prog != null && prog.durationMs > 0L && prog.positionMs > 5000L) {
+                        val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .background(Color.Black.copy(alpha = 0.6f))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(frac)
+                                    .height(3.dp)
+                                    .background(Ice)
+                            )
+                        }
                     }
                 }
                 Column(modifier = Modifier.padding(12.dp)) {

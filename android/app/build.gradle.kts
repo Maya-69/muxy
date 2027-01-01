@@ -56,8 +56,10 @@ dependencies {
     implementation(libs.nanohttpd)
     implementation(libs.zxing.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.ui)
 
-    // Phase 2 will add: Media3 ExoPlayer + dev.jdtech.mpv:libmpv
+    // External intent fallback supports mpv-android/VLC for complex anime ASS typesetting
 
     testImplementation(libs.junit)
 }

@@ -1,5 +1,8 @@
 package io.github.maya69.muxy
 
+import android.content.Context
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,6 +14,8 @@ import androidx.core.app.NotificationCompat
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.security.SecureRandom
 
 class MuxyHostService : Service() {
@@ -23,7 +28,7 @@ class MuxyHostService : Service() {
         db = MuxyDb(this)
         ensureNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
-        server = EmbeddedMuxyServer(db, MuxyDefaults.DEFAULT_PORT).also {
+        server = EmbeddedMuxyServer(this, db, MuxyDefaults.DEFAULT_PORT).also {
             try {
                 it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
                 isRunning = true
@@ -69,7 +74,26 @@ class MuxyHostService : Service() {
     }
 }
 
+private class LimitedInputStream(source: InputStream, private var remaining: Long) :
+    FilterInputStream(source) {
+    override fun read(): Int {
+        if (remaining <= 0L) return -1
+        val b = super.read()
+        if (b != -1) remaining--
+        return b
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val toRead = minOf(len.toLong(), remaining).toInt()
+        val n = super.read(buffer, offset, toRead)
+        if (n > 0) remaining -= n.toLong()
+        return n
+    }
+}
+
 private class EmbeddedMuxyServer(
+    private val context: Context,
     private val db: MuxyDb,
     port: Int
 ) : NanoHTTPD(port) {
@@ -85,10 +109,16 @@ private class EmbeddedMuxyServer(
             put("message", message)
         })
 
-    private fun authorized(session: IHTTPSession): PeerDevice? {
-        val raw = session.headers["authorization"] ?: return null
-        val token = raw.removePrefix("Bearer ").trim()
-        if (token.isEmpty()) return null
+    private fun authorized(session: IHTTPSession, allowQueryToken: Boolean = false): PeerDevice? {
+        val headerTok = session.headers["authorization"]?.removePrefix("Bearer ")?.trim()
+        val token = if (!headerTok.isNullOrEmpty()) {
+            headerTok
+        } else if (allowQueryToken) {
+            session.parameters["token"]?.firstOrNull()?.trim()
+        } else {
+            null
+        }
+        if (token.isNullOrEmpty()) return null
         return db.findPeerByToken(token)
     }
 
@@ -96,6 +126,16 @@ private class EmbeddedMuxyServer(
         val bytes = ByteArray(32)
         rng.nextBytes(bytes)
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun resolveSafFile(folderUriStr: String, relativePath: String): DocumentFile? {
+        var current = DocumentFile.fromTreeUri(context, Uri.parse(folderUriStr)) ?: return null
+        val parts = relativePath.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." }
+        for (part in parts) {
+            if (part == "..") return null
+            current = current.findFile(part) ?: return null
+        }
+        return if (current.isFile) current else null
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -218,6 +258,83 @@ private class EmbeddedMuxyServer(
                     put("items", arr)
                     put("deletedIds", JSONArray(deleted))
                 })
+            }
+
+            path.startsWith("/api/v1/stream/") && session.method == Method.GET -> {
+                if (authorized(session, allowQueryToken = true) == null) {
+                    return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                }
+                val itemId = path.removePrefix("/api/v1/stream/").trim()
+                val (item, folder) = db.findLocalItemWithFolder(itemId)
+                    ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found")
+                val doc = resolveSafFile(folder.path, item.relativePath)
+                    ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "File missing on Android storage")
+                val totalLen = doc.length()
+                val mime = MuxyStreamHelpers.contentTypeForExt(item.container)
+                val rangeHeader = session.headers["range"]
+                val stream = context.contentResolver.openInputStream(doc.uri)
+                    ?: return err(Response.Status.NOT_FOUND, "PERMISSION_DENIED", "Cannot open file stream")
+
+                if (rangeHeader != null) {
+                    val range = MuxyStreamHelpers.parseByteRange(rangeHeader, totalLen)
+                    if (range == null) {
+                        stream.close()
+                        return err(Response.Status.RANGE_NOT_SATISFIABLE, "INVALID_RANGE", "Requested range out of bounds")
+                    }
+                    var skipped = 0L
+                    while (skipped < range.start) {
+                        val s = stream.skip(range.start - skipped)
+                        if (s <= 0L) break
+                        skipped += s
+                    }
+                    val resp = newFixedLengthResponse(
+                        Response.Status.PARTIAL_CONTENT,
+                        mime,
+                        LimitedInputStream(stream, range.length),
+                        range.length
+                    )
+                    resp.addHeader("Accept-Ranges", "bytes")
+                    resp.addHeader("Content-Range", "bytes ${range.start}-${range.end}/$totalLen")
+                    resp
+                } else {
+                    val resp = newFixedLengthResponse(Response.Status.OK, mime, stream, totalLen)
+                    resp.addHeader("Accept-Ranges", "bytes")
+                    resp
+                }
+            }
+
+            path == "/api/v1/progress/sync" && session.method == Method.POST -> {
+                if (authorized(session) == null) return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                val files = HashMap<String, String>()
+                session.parseBody(files)
+                val arr = JSONArray(files["postData"] ?: "[]")
+                val incoming = mutableListOf<WatchProgress>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    incoming.add(
+                        WatchProgress(
+                            canonicalKey = o.getString("canonicalKey"),
+                            positionMs = o.getLong("positionMs"),
+                            durationMs = o.getLong("durationMs"),
+                            watched = o.optBoolean("watched", false),
+                            updatedAtMs = o.getLong("updatedAtMs"),
+                            updatedByDeviceId = o.getString("updatedByDeviceId")
+                        )
+                    )
+                }
+                val merged = db.mergeProgressLww(incoming)
+                val outArr = JSONArray()
+                merged.forEach { p ->
+                    outArr.put(JSONObject().apply {
+                        put("canonicalKey", p.canonicalKey)
+                        put("positionMs", p.positionMs)
+                        put("durationMs", p.durationMs)
+                        put("watched", p.watched)
+                        put("updatedAtMs", p.updatedAtMs)
+                        put("updatedByDeviceId", p.updatedByDeviceId)
+                    })
+                }
+                json(Response.Status.OK, outArr)
             }
 
             else -> err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "Endpoint not found")

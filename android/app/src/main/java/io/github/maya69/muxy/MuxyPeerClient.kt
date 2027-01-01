@@ -153,6 +153,37 @@ object MuxyPeerClient {
                             db.setPeerCursor(peer.id, cursor)
                         }
                     }
+                    // Sync watch progress via LWW
+                    try {
+                        val progArr = JSONArray()
+                        db.allProgress().forEach { p ->
+                            progArr.put(JSONObject().apply {
+                                put("canonicalKey", p.canonicalKey)
+                                put("positionMs", p.positionMs)
+                                put("durationMs", p.durationMs)
+                                put("watched", p.watched)
+                                put("updatedAtMs", p.updatedAtMs)
+                                put("updatedByDeviceId", p.updatedByDeviceId)
+                            })
+                        }
+                        val (pCode, pText) = request("$base/api/v1/progress/sync", "POST", peer.authToken, progArr.toString())
+                        if (pCode in 200..299) {
+                            val mergedArr = JSONArray(pText)
+                            val merged = (0 until mergedArr.length()).map { idx ->
+                                val o = mergedArr.getJSONObject(idx)
+                                WatchProgress(
+                                    canonicalKey = o.getString("canonicalKey"),
+                                    positionMs = o.getLong("positionMs"),
+                                    durationMs = o.getLong("durationMs"),
+                                    watched = o.optBoolean("watched", false),
+                                    updatedAtMs = o.getLong("updatedAtMs"),
+                                    updatedByDeviceId = o.getString("updatedByDeviceId")
+                                )
+                            }
+                            db.mergeProgressLww(merged)
+                        }
+                    } catch (_: Exception) {
+                    }
                     return true
                 }
             } catch (_: Exception) {
