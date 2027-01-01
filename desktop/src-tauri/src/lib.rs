@@ -17,7 +17,7 @@ use models::{
     MpvState, MuxySettings, NodeStatus, PairingSession, Platform, PlaybackSource, ScanReport,
     SharedFolder, SubtitleTrack, TransferJob, WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
-use mpv::{MpvBounds, MpvController};
+use mpv::MpvController;
 use net::{
     detect_lan_ips, detect_tailscale_ip, local_addresses, normalize_base_url, pair_with_remote,
     ping_all_peers,
@@ -467,42 +467,12 @@ async fn get_peer_folders(
 
 #[tauri::command]
 async fn mpv_play(
-    window: tauri::Window,
     core: State<'_, ManagedCore>,
     item_id: String,
     device_id: String,
-    bounds: Option<MpvBounds>,
 ) -> Result<MpvState, String> {
     let source = get_playback_source(core.clone(), item_id, device_id).await?;
-    #[cfg(windows)]
-    let parent_hwnd: Option<isize> = window.hwnd().ok().map(|h| h.0 as isize);
-    #[cfg(not(windows))]
-    let parent_hwnd: Option<isize> = {
-        let _ = window;
-        None
-    };
-    core.mpv
-        .start(core.db.clone(), core.port, source, parent_hwnd, bounds)
-}
-
-#[tauri::command]
-fn mpv_set_bounds(
-    core: State<'_, ManagedCore>,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    visible: bool,
-) {
-    core.mpv.set_bounds(
-        MpvBounds {
-            x,
-            y,
-            width,
-            height,
-        },
-        visible,
-    );
+    core.mpv.start(core.db.clone(), core.port, source)
 }
 
 #[tauri::command]
@@ -711,7 +681,6 @@ pub fn run() {
             save_watch_progress,
             open_external_player,
             mpv_play,
-            mpv_set_bounds,
             mpv_status,
             mpv_command,
             get_peer_folders,

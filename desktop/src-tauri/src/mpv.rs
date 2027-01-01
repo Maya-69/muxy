@@ -306,131 +306,11 @@ pub fn parse_chapter_list(val: &Value) -> Vec<MpvChapter> {
         .collect()
 }
 
-#[cfg(windows)]
-mod win_embed {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-
-    pub type Hwnd = *mut c_void;
-
-    const WS_CHILD: u32 = 0x4000_0000;
-    const WS_VISIBLE: u32 = 0x1000_0000;
-    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
-
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_SHOWWINDOW: u32 = 0x0040;
-    const SWP_HIDEWINDOW: u32 = 0x0080;
-    const HWND_TOP: Hwnd = 0 as Hwnd;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn CreateWindowExW(
-            ex_style: u32,
-            class_name: *const u16,
-            window_name: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            parent: Hwnd,
-            menu: Hwnd,
-            instance: Hwnd,
-            param: *mut c_void,
-        ) -> Hwnd;
-        fn DestroyWindow(hwnd: Hwnd) -> i32;
-        fn SetWindowPos(
-            hwnd: Hwnd,
-            insert_after: Hwnd,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-    }
-
-    pub fn create_child(parent_hwnd: isize, x: i32, y: i32, w: i32, h: i32) -> Option<isize> {
-        // Built-in "STATIC" class creates a zero-overhead borderless black child HWND
-        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                null(),
-                style,
-                x.max(0),
-                y.max(0),
-                w.max(16),
-                h.max(16),
-                parent_hwnd as Hwnd,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if hwnd.is_null() {
-            None
-        } else {
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    x.max(0),
-                    y.max(0),
-                    w.max(16),
-                    h.max(16),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            Some(hwnd as isize)
-        }
-    }
-
-    pub fn set_bounds(child_hwnd: isize, x: i32, y: i32, w: i32, h: i32, visible: bool) {
-        if child_hwnd == 0 {
-            return;
-        }
-        let flags = SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-        unsafe {
-            SetWindowPos(
-                child_hwnd as Hwnd,
-                HWND_TOP,
-                x,
-                y,
-                w.max(1),
-                h.max(1),
-                flags,
-            );
-        }
-    }
-
-    pub fn destroy(child_hwnd: isize) {
-        if child_hwnd != 0 {
-            unsafe {
-                let _ = DestroyWindow(child_hwnd as Hwnd);
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MpvBounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
 struct ActiveSession {
     child: Child,
     ipc_path: String,
     source: PlaybackSource,
     stop_flag: Arc<AtomicBool>,
-    embed_hwnd: Option<isize>,
 }
 
 pub struct MpvController {
@@ -475,10 +355,6 @@ impl MpvController {
             std::thread::sleep(Duration::from_millis(80));
             let _ = sess.child.kill();
             let _ = sess.child.wait();
-            #[cfg(windows)]
-            if let Some(hwnd) = sess.embed_hwnd {
-                win_embed::destroy(hwnd);
-            }
             #[cfg(unix)]
             let _ = std::fs::remove_file(&sess.ipc_path);
         }
@@ -487,28 +363,11 @@ impl MpvController {
         st.mpv_available = self.is_available();
     }
 
-    pub fn set_bounds(&self, bounds: MpvBounds, visible: bool) {
-        #[cfg(windows)]
-        {
-            if let Some(sess) = self.active.lock().unwrap().as_ref() {
-                if let Some(hwnd) = sess.embed_hwnd {
-                    win_embed::set_bounds(hwnd, bounds.x, bounds.y, bounds.width, bounds.height, visible);
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (bounds, visible);
-        }
-    }
-
     pub fn start(
         self: &Arc<Self>,
         db: Arc<Database>,
         port: u16,
         source: PlaybackSource,
-        parent_hwnd: Option<isize>,
-        bounds: Option<MpvBounds>,
     ) -> Result<MpvState, String> {
         let Some(mpv_bin) = find_mpv(&self.app_data_dir) else {
             return Err("mpv is not installed or bundled yet.".into());
@@ -516,20 +375,6 @@ impl MpvController {
 
         // Close any previous playback session cleanly
         self.stop(&db, port);
-
-        // On Windows, create a borderless child HWND inside the Muxy window so mpv plays inline!
-        #[cfg(windows)]
-        let embed_hwnd: Option<isize> = match (parent_hwnd, bounds) {
-            (Some(parent), Some(b)) if parent != 0 && b.width > 16 && b.height > 16 => {
-                win_embed::create_child(parent, b.x, b.y, b.width, b.height)
-            }
-            _ => None,
-        };
-        #[cfg(not(windows))]
-        let embed_hwnd: Option<isize> = {
-            let _ = (parent_hwnd, bounds);
-            None
-        };
 
         let ipc_path = ipc_endpoint();
         let mut cmd = Command::new(&mpv_bin);
@@ -550,17 +395,11 @@ impl MpvController {
             .arg("--demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
             .arg("--sub-auto=fuzzy")
             .arg("--audio-file-auto=fuzzy")
-            .arg("--keep-open=no");
-
-        if let Some(wid) = embed_hwnd {
-            cmd.arg(format!("--wid={wid}"))
-                .arg("--no-border")
-                .arg("--osc=no")
-                .arg("--osd-bar=no")
-                .arg("--cursor-autohide=1000");
-        } else {
-            cmd.arg("--osc=yes").arg("--osd-bar=yes");
-        }
+            .arg("--keep-open=no")
+            .arg("--autofit-larger=85%x85%")
+            .arg("--osc=yes")
+            .arg("--osd-bar=yes")
+            .arg("--script-opts=osc-layout=bottombar,osc-seekbarstyle=bar,osc-timetotal=yes,osc-deadzonesize=0.8,osc-minmousemove=2,osc-scalewindowed=1.1,osc-scalefullscreen=1.1,osc-fadeduration=250,osc-boxalpha=110");
 
         if source.position_ms > 5_000 {
             let start_sec = (source.position_ms as f64 / 1000.0).max(0.0);
@@ -625,7 +464,6 @@ impl MpvController {
             ipc_path: ipc_path.clone(),
             source: source.clone(),
             stop_flag: stop_flag.clone(),
-            embed_hwnd,
         });
 
         // Background poller updates live tracks/chapters/position and syncs watch progress to SQLite
@@ -655,11 +493,7 @@ impl MpvController {
                 if exited {
                     let snap = ctrl.state.lock().unwrap().clone();
                     persist_state_progress(&db_bg, port, &source.canonical_key, snap.position_sec, snap.duration_sec);
-                    let ended_hwnd = ctrl.active.lock().unwrap().take().and_then(|s| s.embed_hwnd);
-                    #[cfg(windows)]
-                    if let Some(hwnd) = ended_hwnd {
-                        win_embed::destroy(hwnd);
-                    }
+                    *ctrl.active.lock().unwrap() = None;
                     let mut st = ctrl.state.lock().unwrap();
                     *st = MpvState::idle();
                     st.mpv_available = ctrl.is_available();

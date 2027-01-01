@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Camera,
@@ -24,23 +24,11 @@ interface Props {
   source: PlaybackSource | null;
   mpvInitial: MpvState | null;
   onBack: () => void;
-  onSwitchToMpv: (entry: CatalogEntry, bounds?: { x: number; y: number; width: number; height: number }) => void;
+  onSwitchToMpv: (entry: CatalogEntry) => void;
   onProgressSaved: () => void;
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
-
-export function measureElementPhysicalBounds(el: HTMLElement | null) {
-  if (!el) return undefined;
-  const r = el.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  return {
-    x: Math.round(r.left * dpr),
-    y: Math.round(r.top * dpr),
-    width: Math.max(16, Math.round(r.width * dpr)),
-    height: Math.max(16, Math.round(r.height * dpr)),
-  };
-}
 
 export function TheaterPlayerView({
   entry,
@@ -52,7 +40,6 @@ export function TheaterPlayerView({
   onProgressSaved,
 }: Props) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const videoSlotRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const ambilightRef = useRef<HTMLCanvasElement | null>(null);
   const lastSavedRef = useRef(0);
@@ -78,46 +65,7 @@ export function TheaterPlayerView({
     setMpv(mpvInitial);
   }, [mpvInitial]);
 
-  // Keep embedded Win32 mpv child HWND glued precisely inside videoSlotRef!
-  const syncMpvBounds = useCallback(
-    (visible = true) => {
-      if (mode !== "mpv" || !muxyApi.isTauri()) return;
-      const b = measureElementPhysicalBounds(videoSlotRef.current);
-      if (!b) return;
-      // Hide native child HWND while floating popovers are open so controls stay clickable
-      void muxyApi.mpvSetBounds(b.x, b.y, b.width, b.height, visible && !showTracksPopover);
-    },
-    [mode, showTracksPopover],
-  );
-
-  useEffect(() => {
-    if (mode !== "mpv") return;
-    syncMpvBounds(true);
-    const ro = new ResizeObserver(() => syncMpvBounds(true));
-    if (videoSlotRef.current) ro.observe(videoSlotRef.current);
-    const onResize = () => syncMpvBounds(true);
-    const onScroll = () => syncMpvBounds(true);
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onScroll, true);
-    const tick = window.setTimeout(() => syncMpvBounds(true), 120);
-    return () => {
-      window.clearTimeout(tick);
-      ro.disconnect();
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onScroll, true);
-    };
-  }, [mode, isFullscreen, syncMpvBounds]);
-
-  // Cleanly stop embedded mpv when leaving Theater view
-  useEffect(() => {
-    return () => {
-      if (mode === "mpv") {
-        void muxyApi.mpvCommand("stop").catch(() => {});
-      }
-    };
-  }, [mode]);
-
-  // Poll mpv status
+  // Poll mpv status (do NOT kill standalone mpv on tab switch — user controls it freely!)
   useEffect(() => {
     if (mode !== "mpv") return;
     const timer = window.setInterval(() => {
@@ -202,13 +150,17 @@ export function TheaterPlayerView({
   };
 
   const toggleFullscreen = async () => {
+    if (mode === "mpv") {
+      await sendMpv("fullscreen");
+      return;
+    }
     const el = stageRef.current;
     if (!el) return;
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await el.requestFullscreen();
     } catch {
-      if (mode === "mpv") await sendMpv("fullscreen");
+      // Ignore if rejected
     }
   };
 
@@ -375,19 +327,17 @@ export function TheaterPlayerView({
               {entry.deviceName} ·{" "}
               <span className="text-ice">
                 {mode === "mpv"
-                  ? `mpv Embedded · ${mpv?.hwdec && mpv.hwdec !== "no" ? "HW" : "SW"}`
+                  ? `mpv Window · ${mpv?.hwdec && mpv.hwdec !== "no" ? "HW" : "SW"}`
                   : "Inline Ambilight"}
               </span>
             </span>
             {mode === "html5" && (
               <button
-                onClick={() =>
-                  onSwitchToMpv(entry, measureElementPhysicalBounds(videoSlotRef.current))
-                }
+                onClick={() => onSwitchToMpv(entry)}
                 className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-obsidian/65 px-3 py-1 text-[11px] font-medium text-ice backdrop-blur-md hover:border-accent/60 hover:text-accent"
               >
                 <ExternalLink className="h-3 w-3" />
-                Switch to mpv
+                Open in mpv
               </button>
             )}
           </div>
@@ -418,9 +368,8 @@ export function TheaterPlayerView({
           </div>
         </div>
 
-        {/* Dedicated Video Slot: HTML5 <video> OR embedded borderless Win32 mpv child HWND! */}
+        {/* Video Stage (HTML5 inline w/ Ambilight OR Ambient mpv Now-Playing Hub) */}
         <div
-          ref={videoSlotRef}
           className={`relative w-full bg-black ${
             isFullscreen ? "flex-1" : "aspect-video"
           }`}
@@ -472,21 +421,69 @@ export function TheaterPlayerView({
               ))}
             </video>
           ) : (
-            /* Shown behind/when mpv HWND initializes or after tracks drawer hides HWND temporarily */
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-center">
+            /* Clean Ambient Now-Playing Card for standalone mpv (full OSC controls live right on the mpv video window!) */
+            <div className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden px-6 text-center">
               {backdropArt && (
                 <img
                   src={backdropArt}
                   alt={entry.title}
-                  className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30 blur-sm"
+                  className="pointer-events-none absolute inset-0 h-full w-full scale-105 object-cover opacity-55 blur-sm"
                 />
               )}
-              <div className="relative z-10 text-xs text-white/80">
-                {mpv?.running
-                  ? showTracksPopover
-                    ? "Video paused behind track selector — close to resume view"
-                    : "Attaching embedded mpv GPU surface…"
-                  : "Playback finished."}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/65" />
+              <div className="relative z-10 max-w-lg space-y-3">
+                <div className="mx-auto inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-3.5 py-1 text-[11px] font-medium text-accent backdrop-blur-md">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      mpv?.running ? "bg-online" : "bg-mutedMeta"
+                    }`}
+                  />
+                  {mpv?.running
+                    ? `Playing in mpv · ${mpv.hwdec && mpv.hwdec !== "no" ? `HW (${mpv.hwdec})` : "SW"}`
+                    : "mpv playback ended"}
+                </div>
+                <h2 className="text-2xl font-bold text-white drop-shadow">
+                  {entry.title}
+                </h2>
+                <p className="text-xs leading-relaxed text-white/75">
+                  The native <strong>mpv</strong> window has full on-screen controls
+                  for audio tracks, subtitles, chapters, and volume — or use the
+                  synced controls below.
+                </p>
+                <div className="flex flex-wrap justify-center gap-2 pt-1 text-[11px] text-white/70">
+                  <span className="rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-md">
+                    <strong className="text-white">Space</strong> Pause
+                  </span>
+                  <span className="rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-md">
+                    <strong className="text-white">F</strong> Fullscreen
+                  </span>
+                  <span className="rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-md">
+                    <strong className="text-white">J</strong> Subs
+                  </span>
+                  <span className="rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-md">
+                    <strong className="text-white">#</strong> Audio
+                  </span>
+                  <span className="rounded-full bg-black/55 px-2.5 py-1 backdrop-blur-md">
+                    <strong className="text-white">Z / X</strong> Sub Delay
+                  </span>
+                </div>
+                {mpv?.running && (
+                  <div className="flex justify-center gap-2 pt-2">
+                    <button
+                      onClick={() => void sendMpv("fullscreen")}
+                      className="rounded-full bg-ice px-4 py-1.5 text-xs font-semibold text-obsidian transition hover:bg-accent hover:text-accentInk"
+                    >
+                      Toggle Fullscreen
+                    </button>
+                    <button
+                      onClick={() => void sendMpv("screenshot")}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/55 px-4 py-1.5 text-xs text-white backdrop-blur-md hover:bg-white/15"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      Screenshot
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -497,11 +494,11 @@ export function TheaterPlayerView({
               <button
                 onClick={() => {
                   setPlayError(null);
-                  onSwitchToMpv(entry, measureElementPhysicalBounds(videoSlotRef.current));
+                  onSwitchToMpv(entry);
                 }}
                 className="rounded-full bg-accent px-5 py-2 text-xs font-semibold text-accentInk hover:opacity-90"
               >
-                Play in mpv (Inline)
+                Open in mpv
               </button>
             </div>
           )}

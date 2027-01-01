@@ -423,25 +423,11 @@ export default function App() {
     }
   };
 
-  // Hybrid inline theater launcher:
+  // Hybrid theater launcher:
   // - HTML5-friendly formats (MP4/WebM) open inline with real-time 15fps Ambilight halo
-  // - MKV/AVI/etc. (or forced mpv) open embedded mpv GPU Direct Play right inside the window!
-  const launchMpvTheater = async (
-    entry: CatalogEntry,
-    bounds?: { x: number; y: number; width: number; height: number },
-  ) => {
-    // Estimate initial theater slot bounds so mpv embeds immediately with zero popup flash
-    const dpr = window.devicePixelRatio || 1;
-    const sidebarW = window.innerWidth >= 768 ? 240 : 0;
-    const availW = Math.min(1024, Math.max(480, window.innerWidth - sidebarW - 96));
-    const slotH = Math.round((availW * 9) / 16);
-    const estBounds = bounds ?? {
-      x: Math.round((sidebarW + (window.innerWidth - sidebarW - availW) / 2) * dpr),
-      y: Math.round(180 * dpr),
-      width: Math.round(availW * dpr),
-      height: Math.round(slotH * dpr),
-    };
-    const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId, estBounds);
+  // - MKV/AVI/etc. (or forced mpv) open standalone mpv with sleek bottombar OSC + inline synced controls
+  const launchMpvTheater = async (entry: CatalogEntry) => {
+    const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId);
     setTheater({ entry, mode: "mpv", source: null, mpvInitial: mpv });
   };
 
@@ -838,7 +824,7 @@ export default function App() {
                   setTheater(null);
                   void refreshAll();
                 }}
-                onSwitchToMpv={(entry, bounds) => void launchMpvTheater(entry, bounds)}
+                onSwitchToMpv={(entry) => void launchMpvTheater(entry)}
                 onProgressSaved={() => void refreshAll()}
               />
             ) : (
