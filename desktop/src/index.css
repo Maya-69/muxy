@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: #0f1215;
+    color: #e6edf3;
+  }
+}
+
+.muxy-offline-poster {
+  filter: grayscale(100%) blur(6px) brightness(0.62);
+}
+
+.muxy-hero-fade {
+  background: linear-gradient(
+      90deg,
+      rgba(15, 18, 21, 0.94) 0%,
+      rgba(15, 18, 21, 0.62) 45%,
+      rgba(15, 18, 21, 0.12) 100%
+    ),
+    linear-gradient(180deg, rgba(15, 18, 21, 0.05) 45%, #0f1215 100%);
+}
