@@ -395,12 +395,46 @@ pub async fn run_transfer_job(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "DEVICE_OFFLINE: Peer is no longer paired.".to_string())?;
 
-    let addr = peer
-        .info
-        .addresses
-        .first()
-        .ok_or_else(|| "DEVICE_OFFLINE: No reachable address for peer.".to_string())?;
-    let base = normalize_base_url(addr);
+    if peer.info.addresses.is_empty() {
+        return Err("DEVICE_OFFLINE: No reachable address for peer.".to_string());
+    }
+
+    // Try every known peer address (Tailscale & LAN) so the transfer uses whichever is reachable.
+    let mut reachable_base: Option<String> = None;
+    let mut last_connect_err = String::new();
+    for addr in &peer.info.addresses {
+        let candidate = normalize_base_url(addr);
+        match client
+            .get(format!("{candidate}/api/v1/health"))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                reachable_base = Some(candidate);
+                break;
+            }
+            Ok(resp) => {
+                last_connect_err = format!("{candidate} returned HTTP {}", resp.status());
+            }
+            Err(e) => {
+                let reason = if e.is_timeout() {
+                    "timed out"
+                } else if e.is_connect() {
+                    "connection refused"
+                } else {
+                    "network error"
+                };
+                last_connect_err = format!("{candidate} ({reason})");
+            }
+        }
+    }
+    let Some(base) = reachable_base else {
+        return Err(format!(
+            "DEVICE_OFFLINE: Could not reach {} at {}. Open Muxy on {} and tap Devices -> Start Host.",
+            peer.info.name, last_connect_err, peer.info.name
+        ));
+    };
 
     db.update_transfer_status(job_id, TransferStatus::Running, None)
         .map_err(|e| e.to_string())?;
@@ -420,12 +454,35 @@ pub async fn run_transfer_job(
             .bearer_auth(&peer.auth_token)
             .send()
             .await
-            .map_err(|e| format!("DEVICE_OFFLINE: Could not fetch transfer manifest ({e})"))?;
+            .map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "timed out"
+                } else if e.is_connect() {
+                    "connection refused"
+                } else {
+                    "request failed"
+                };
+                format!(
+                    "DEVICE_OFFLINE: Could not fetch transfer manifest from {base} ({reason}). Make sure Host Service is running on {}.",
+                    peer.info.name
+                )
+            })?;
 
         let manifest: TransferManifest = if resp.status().is_success() {
             resp.json()
                 .await
                 .map_err(|e| format!("Invalid transfer manifest: {e}"))?
+        } else if resp.status() == reqwest::StatusCode::NOT_FOUND && job.total_bytes > 0 {
+            // Backward-compatible fallback for older peer builds without /transfer/manifest
+            TransferManifest {
+                item_id: job.item_id.clone(),
+                file_name: job.file_name.clone(),
+                total_bytes: job.total_bytes,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                fast_hash: job.expected_fast_hash.clone(),
+                full_blake3: None,
+                chunks: plan_chunks(job.total_bytes, DEFAULT_CHUNK_SIZE),
+            }
         } else {
             return Err(format!(
                 "TRANSFER_FAILED: Peer returned HTTP {} for manifest.",

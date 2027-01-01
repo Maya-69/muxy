@@ -4,8 +4,20 @@ use std::process::Command;
 
 const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
-/// Safely joins a folder root and relative path while blocking `..` path traversal.
+/// Safely joins a folder root and relative path while blocking `..` traversal,
+/// absolute Unix/Windows paths, and Windows drive-letter prefixes on every OS.
 pub fn safe_resolve_path(folder_root: &str, relative_path: &str) -> Option<PathBuf> {
+    let normalized = relative_path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if normalized.split('/').any(|seg| seg == "..") {
+        return None;
+    }
     let rel = Path::new(relative_path);
     if rel.is_absolute() {
         return None;
