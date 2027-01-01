@@ -10,27 +10,66 @@ export interface NodeStatus {
   platform: Platform;
   listenPort: number;
   downloadDir: string;
+  tailscaleIp: string | null;
+  lanIps: string[];
   tmdbConfigured: boolean;
+  peerCount: number;
+  onlinePeerCount: number;
+  localItemCount: number;
 }
 
-export interface SharedDevice {
+export interface DeviceInfo {
   id: string;
   name: string;
   platform: Platform;
   online: boolean;
-  lastSeenLabel: string;
-  address: string;
+  lastSeenMs: number;
+  addresses: string[];
+  canHost: boolean;
+  version: string;
 }
 
-export interface MediaCardItem {
+export interface SharedFolder {
   id: string;
+  label: string;
+  path: string;
+  category: FolderCategory;
+  itemCount: number;
+}
+
+export interface CatalogEntry {
+  id: string;
+  canonicalKey: string;
+  folderId: string;
+  relativePath: string;
   title: string;
   category: FolderCategory;
-  year: number;
-  rating?: number;
-  overview: string;
-  genres: string[];
+  sizeBytes: number;
+  mtimeMs: number;
+  fastHash: string;
+  container?: string;
+  updatedAtMs: number;
+  deviceId: string;
   deviceName: string;
+  devicePlatform: Platform;
   online: boolean;
-  lastSeenLabel?: string;
+  lastSeenMs: number;
+  isLocal: boolean;
+}
+
+export interface PairingSession {
+  pin: string;
+  expiresAtMs: number;
+  addresses: string[];
+  port: number;
+  qrPayload: string;
+}
+
+export interface ScanReport {
+  foldersScanned: number;
+  addedOrUpdated: number;
+  skippedUnchanged: number;
+  removed: number;
+  durationMs: number;
+  errors: string[];
 }

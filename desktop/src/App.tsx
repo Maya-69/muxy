@@ -1,16 +1,32 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowDownToLine,
+  Film,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Laptop,
   Play,
+  QrCode,
+  RefreshCw,
   Search,
   Share2,
   Smartphone,
+  Trash2,
+  Wifi,
   WifiOff,
 } from "lucide-react";
-import type { MediaCardItem, NodeStatus, SharedDevice } from "./types/muxy";
+import { formatBytes, formatRelativeTime, muxyApi } from "./lib/api";
+import type {
+  CatalogEntry,
+  DeviceInfo,
+  FolderCategory,
+  NodeStatus,
+  PairingSession,
+  ScanReport,
+  SharedFolder,
+} from "./types/muxy";
 
 type NavTab = "home" | "movies" | "series" | "anime" | "folders" | "devices";
 
@@ -23,90 +39,212 @@ const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "devices", label: "Devices" },
 ];
 
-const PLACEHOLDER_DEVICES: SharedDevice[] = [
-  {
-    id: "dev-win",
-    name: "This PC",
-    platform: "windows",
-    online: true,
-    lastSeenLabel: "Active now",
-    address: "127.0.0.1:47820",
-  },
-  {
-    id: "dev-android",
-    name: "Android Phone",
-    platform: "android",
-    online: false,
-    lastSeenLabel: "Pairing ready (Phase 1)",
-    address: "Tailscale pending",
-  },
-  {
-    id: "dev-linux",
-    name: "Linux Box",
-    platform: "linux",
-    online: false,
-    lastSeenLabel: "Pairing ready (Phase 1)",
-    address: "Tailscale pending",
-  },
+const CATEGORIES: { value: FolderCategory; label: string }[] = [
+  { value: "movies", label: "Movies" },
+  { value: "series", label: "Series" },
+  { value: "anime", label: "Anime" },
+  { value: "personal", label: "Personal / Custom" },
 ];
 
-const SAMPLE_ITEMS: MediaCardItem[] = [
-  {
-    id: "sample-1",
-    title: "Add Your First Media Folder",
-    category: "movies",
-    year: 2027,
-    overview:
-      "Muxy Phase 0 bootstrap is ready. In Phase 1 you'll pair devices with a 6-digit PIN or QR code and index Movies, Series, Anime, and Personal folders.",
-    genres: ["Lossless Direct Play", "Tailscale Ready", "BLAKE3 Resume"],
-    deviceName: "This PC",
-    online: true,
-  },
-  {
-    id: "sample-2",
-    title: "Offline Device Preview",
-    category: "anime",
-    year: 2026,
-    overview:
-      "Media hosted only on unreachable machines renders blurred and grayscale with a disabled Watch pill.",
-    genres: ["Anime", "ASS Subtitles"],
-    deviceName: "Linux Box",
-    online: false,
-    lastSeenLabel: "Offline",
-  },
-];
+function PlatformIcon({ platform }: { platform: DeviceInfo["platform"] }) {
+  if (platform === "android") return <Smartphone className="h-5 w-5" />;
+  if (platform === "linux") return <HardDrive className="h-5 w-5" />;
+  return <Laptop className="h-5 w-5" />;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [search, setSearch] = useState("");
   const [status, setStatus] = useState<NodeStatus | null>(null);
-  const [selected, setSelected] = useState<MediaCardItem>(SAMPLE_ITEMS[0]);
+  const [folders, setFolders] = useState<SharedFolder[]>([]);
+  const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
+  const [peers, setPeers] = useState<DeviceInfo[]>([]);
+  const [selected, setSelected] = useState<CatalogEntry | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [scanReport, setScanReport] = useState<ScanReport | null>(null);
+
+  // Add folder form state
+  const [folderLabel, setFolderLabel] = useState("");
+  const [folderPath, setFolderPath] = useState("");
+  const [folderCategory, setFolderCategory] = useState<FolderCategory>("movies");
+
+  // Pairing state
+  const [pairing, setPairing] = useState<PairingSession | null>(null);
+  const [remoteAddr, setRemoteAddr] = useState("");
+  const [remotePin, setRemotePin] = useState("");
+  const [pairNotice, setPairNotice] = useState<string | null>(null);
+
+  const refreshAll = useCallback(async () => {
+    if (!muxyApi.isTauri()) return;
+    try {
+      const [s, f, c, p] = await Promise.all([
+        muxyApi.getNodeStatus(),
+        muxyApi.listFolders(),
+        muxyApi.listCatalog(),
+        muxyApi.listPeers(),
+      ]);
+      setStatus(s);
+      setFolders(f);
+      setCatalog(c);
+      setPeers(p);
+      setSelected((prev) => {
+        if (prev && c.some((item) => item.id === prev.id)) {
+          return c.find((item) => item.id === prev.id) ?? prev;
+        }
+        return c[0] ?? null;
+      });
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    async function loadStatus() {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const result = await invoke<NodeStatus>("get_node_status");
-        if (!cancelled) setStatus(result);
-      } catch {
-        // Running inside browser dev server without Tauri runtime
+    refreshAll();
+    const timer = window.setInterval(refreshAll, 10_000);
+    return () => window.clearInterval(timer);
+  }, [refreshAll]);
+
+  const filteredCatalog = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return catalog.filter((entry) => {
+      if (
+        (activeTab === "movies" ||
+          activeTab === "series" ||
+          activeTab === "anime") &&
+        entry.category !== activeTab
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.title.toLowerCase().includes(q) ||
+        entry.relativePath.toLowerCase().includes(q) ||
+        entry.deviceName.toLowerCase().includes(q)
+      );
+    });
+  }, [activeTab, catalog, search]);
+
+  const handleBrowseFolder = async () => {
+    const picked = await muxyApi.pickFolder();
+    if (picked) {
+      setFolderPath(picked);
+      if (!folderLabel.trim()) {
+        const parts = picked.replace(/\\/g, "/").split("/");
+        setFolderLabel(parts[parts.length - 1] || "");
       }
     }
-    loadStatus();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  };
+
+  const handleAddFolder = async () => {
+    if (!folderPath.trim()) {
+      setError("Pick or enter a valid folder path.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await muxyApi.addFolder(folderLabel, folderPath, folderCategory);
+      setFolderLabel("");
+      setFolderPath("");
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveFolder = async (folderId: string) => {
+    setBusy(true);
+    try {
+      await muxyApi.removeFolder(folderId);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleScan = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const report = await muxyApi.scanFolders();
+      setScanReport(report);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGeneratePin = async () => {
+    setError(null);
+    setPairNotice(null);
+    try {
+      const session = await muxyApi.createPairingSession();
+      setPairing(session);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handlePairRemote = async () => {
+    if (!remoteAddr.trim() || remotePin.trim().length !== 6) {
+      setError("Enter the remote Tailscale/LAN address and 6-digit PIN.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setPairNotice(null);
+    try {
+      const device = await muxyApi.pairWithPeer(remoteAddr, remotePin);
+      setPairNotice(`Paired with ${device.name}.`);
+      setRemoteAddr("");
+      setRemotePin("");
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePingPeers = async () => {
+    setBusy(true);
+    try {
+      const updated = await muxyApi.pingPeers();
+      setPeers(updated);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemovePeer = async (peerId: string) => {
+    setBusy(true);
+    try {
+      await muxyApi.removePeer(peerId);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-obsidian text-ice">
-      {/* Top Navigation */}
-      <header className="sticky top-0 z-20 flex items-center justify-between border-b border-white/5 bg-obsidian/85 px-6 py-4 backdrop-blur-md">
-        <div className="flex items-center gap-8">
-          <span className="text-lg font-semibold tracking-tight text-ice">
-            muxy
-          </span>
-          <nav className="hidden items-center gap-1 md:flex">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-4 border-b border-white/5 bg-obsidian/90 px-6 py-4 backdrop-blur-md">
+        <div className="flex items-center gap-6">
+          <span className="text-lg font-bold tracking-tight text-ice">muxy</span>
+          <nav className="flex flex-wrap items-center gap-1">
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -115,7 +253,7 @@ export default function App() {
                   onClick={() => setActiveTab(item.id)}
                   className={`rounded-full px-3.5 py-1.5 text-sm transition ${
                     active
-                      ? "bg-ice text-obsidian font-medium"
+                      ? "bg-ice font-medium text-obsidian"
                       : "text-mutedMeta hover:text-ice"
                   }`}
                 >
@@ -127,173 +265,517 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3">
-          <button
-            className="flex items-center gap-2 rounded-full border border-white/10 bg-slateSurface/80 px-3.5 py-1.5 text-sm text-mutedMeta hover:border-white/20 hover:text-ice"
-            title="Search library (Phase 2)"
-          >
-            <Search className="h-4 w-4" />
-            <span className="hidden sm:inline">Search</span>
-          </button>
+          <div className="flex items-center gap-2 rounded-full border border-white/10 bg-slateSurface px-3 py-1.5">
+            <Search className="h-4 w-4 text-mutedMeta" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search library..."
+              className="w-36 bg-transparent text-xs text-ice placeholder:text-mutedMeta focus:outline-none sm:w-48"
+            />
+          </div>
           <div className="flex items-center gap-2 rounded-full border border-white/10 bg-slateSurface px-3 py-1.5 text-xs">
-            <span className="h-2 w-2 rounded-full bg-online" />
-            <span>{status ? `Port ${status.listenPort}` : "UI Preview"}</span>
+            <span
+              className={`h-2 w-2 rounded-full ${
+                status?.tailscaleIp ? "bg-online" : "bg-offline"
+              }`}
+            />
+            <span>
+              {status?.tailscaleIp
+                ? status.tailscaleIp
+                : status
+                  ? `LAN :${status.listenPort}`
+                  : "Preview"}
+            </span>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl space-y-8 px-6 py-6">
-        {/* Hero / Detail Spotlight (mirrors Reference #2 + #3) */}
-        <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-slateSurface">
-          <div className="muxy-hero-fade px-8 py-12 md:px-12 md:py-16">
-            <div className="mb-4 flex flex-wrap items-center gap-2">
-              <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium uppercase tracking-wider text-ice">
-                {selected.category}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
-                  selected.online
-                    ? "bg-online/15 text-online"
-                    : "bg-offline/25 text-mutedMeta"
-                }`}
-              >
-                {selected.online ? (
-                  <span className="h-1.5 w-1.5 rounded-full bg-online" />
-                ) : (
-                  <WifiOff className="h-3.5 w-3.5" />
-                )}
-                {selected.online
-                  ? `Online · ${selected.deviceName}`
-                  : `Offline · ${selected.deviceName}`}
-              </span>
-            </div>
-
-            <h1 className="max-w-2xl text-3xl font-bold tracking-tight md:text-5xl">
-              {selected.title}
-            </h1>
-            <p className="mt-4 max-w-xl text-sm leading-relaxed text-mutedMeta md:text-base">
-              {selected.overview}
-            </p>
-
-            <div className="mt-6 flex flex-wrap items-center gap-2">
-              {selected.genres.map((genre) => (
-                <span
-                  key={genre}
-                  className="rounded-full border border-white/10 bg-obsidian/50 px-3 py-1 text-xs text-mutedMeta"
-                >
-                  {genre}
-                </span>
-              ))}
-            </div>
-
-            <div className="mt-8 flex flex-wrap items-center gap-3">
-              <button
-                disabled={!selected.online}
-                className={`inline-flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold transition ${
-                  selected.online
-                    ? "bg-ice text-obsidian hover:bg-white"
-                    : "cursor-not-allowed bg-white/10 text-mutedMeta"
-                }`}
-              >
-                <Play className="h-4 w-4 fill-current" />
-                {selected.online ? "Watch" : "Device Offline"}
-              </button>
-              <button className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10">
-                <ArrowDownToLine className="h-4 w-4" />
-                Download
-              </button>
-              <button className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10">
-                <Share2 className="h-4 w-4" />
-                Share Link
-              </button>
-              <button className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10">
-                <FolderOpen className="h-4 w-4" />
-                Open Folder
-              </button>
-            </div>
+        {error && (
+          <div className="flex items-center justify-between rounded-2xl border border-red-400/30 bg-red-950/40 px-4 py-3 text-sm text-red-200">
+            <span>{error}</span>
+            <button
+              onClick={() => setError(null)}
+              className="text-xs text-red-300 underline"
+            >
+              Dismiss
+            </button>
           </div>
-        </section>
+        )}
 
-        {/* Devices Row */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-semibold">Devices</h2>
-            <span className="text-xs text-mutedMeta">
-              Tailscale mesh transport (v1)
-            </span>
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            {PLACEHOLDER_DEVICES.map((device) => (
-              <div
-                key={device.id}
-                className="flex items-center justify-between rounded-2xl border border-white/10 bg-slateCard/80 p-4"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-obsidian/70 text-mutedMeta">
-                    {device.platform === "android" ? (
-                      <Smartphone className="h-5 w-5" />
-                    ) : device.platform === "linux" ? (
-                      <HardDrive className="h-5 w-5" />
-                    ) : (
-                      <Laptop className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div>
-                    <div className="text-sm font-medium text-ice">
-                      {device.name}
-                    </div>
-                    <div className="text-xs text-mutedMeta">
-                      {device.lastSeenLabel}
-                    </div>
-                  </div>
-                </div>
-                <span
-                  className={`h-2.5 w-2.5 rounded-full ${
-                    device.online ? "bg-online" : "bg-offline"
-                  }`}
-                />
+        {/* DEVICES TAB */}
+        {activeTab === "devices" && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-bold">Devices & Pairing</h1>
+                <p className="text-sm text-mutedMeta">
+                  Pair Windows, Linux, and Android once over LAN or Tailscale.
+                </p>
               </div>
-            ))}
-          </div>
-        </section>
+              <div className="flex gap-2">
+                <button
+                  onClick={handleGeneratePin}
+                  className="inline-flex items-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white"
+                >
+                  <QrCode className="h-4 w-4" />
+                  Generate PIN / QR
+                </button>
+                <button
+                  onClick={handlePingPeers}
+                  disabled={busy}
+                  className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-slateSurface px-4 py-2 text-sm text-ice hover:bg-white/10 disabled:opacity-50"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Refresh
+                </button>
+              </div>
+            </div>
 
-        {/* State Preview Row (Online vs Offline card treatment) */}
-        <section className="space-y-3">
-          <h2 className="text-lg font-semibold">Card State Preview</h2>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {SAMPLE_ITEMS.map((item) => (
-              <button
-                key={item.id}
-                onClick={() => setSelected(item)}
-                className="group relative overflow-hidden rounded-2xl border border-white/10 bg-slateCard text-left transition hover:border-white/25"
-              >
-                <div className="relative h-48 w-full overflow-hidden">
-                  <div
-                    className={`h-full w-full bg-gradient-to-br from-slateSurface via-[#2b3945] to-[#11171d] ${
-                      item.online ? "" : "muxy-offline-poster"
-                    }`}
-                  />
-                  {!item.online && (
-                    <div className="absolute inset-0 flex items-center justify-center p-3">
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-obsidian/80 px-3 py-1 text-xs font-medium text-ice backdrop-blur-sm">
-                        <WifiOff className="h-3.5 w-3.5" />
-                        Offline · {item.deviceName}
+            {pairing && (
+              <section className="grid gap-6 rounded-3xl border border-white/10 bg-slateCard p-6 md:grid-cols-[auto_1fr]">
+                <div className="flex items-center justify-center rounded-2xl bg-ice p-4">
+                  <QRCodeSVG value={pairing.qrPayload} size={172} />
+                </div>
+                <div className="space-y-3">
+                  <div className="text-xs font-medium uppercase tracking-wider text-mutedMeta">
+                    Active Pairing Code (expires in 5 min)
+                  </div>
+                  <div className="font-mono text-4xl font-bold tracking-[0.25em] text-ice">
+                    {pairing.pin}
+                  </div>
+                  <div className="space-y-1 text-xs text-mutedMeta">
+                    <div>
+                      Addresses:{" "}
+                      <span className="text-ice">
+                        {pairing.addresses.join(" · ") || `127.0.0.1:${pairing.port}`}
                       </span>
                     </div>
+                    <div>
+                      Scan the QR code from Muxy Android, or enter the address
+                      and 6-digit PIN on the other device.
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Pair with remote peer */}
+            <section className="rounded-3xl border border-white/10 bg-slateSurface p-5">
+              <h2 className="mb-3 text-sm font-semibold">Pair With Another Device</h2>
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <input
+                  value={remoteAddr}
+                  onChange={(e) => setRemoteAddr(e.target.value)}
+                  placeholder="Tailscale or LAN IP (e.g. 100.x.x.x:47820)"
+                  className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 text-sm text-ice placeholder:text-mutedMeta focus:border-ice/40 focus:outline-none"
+                />
+                <input
+                  value={remotePin}
+                  onChange={(e) =>
+                    setRemotePin(e.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  placeholder="6-digit PIN"
+                  className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 font-mono text-sm tracking-widest text-ice placeholder:text-mutedMeta focus:border-ice/40 focus:outline-none sm:w-40"
+                />
+                <button
+                  onClick={handlePairRemote}
+                  disabled={busy}
+                  className="rounded-full bg-ice px-6 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                >
+                  Pair
+                </button>
+              </div>
+              {pairNotice && (
+                <p className="mt-2 text-xs text-online">{pairNotice}</p>
+              )}
+            </section>
+
+            {/* Peer list */}
+            <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+              {/* Self card */}
+              <div className="rounded-2xl border border-online/25 bg-slateCard/90 p-4">
+                <div className="flex items-start justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-obsidian text-ice">
+                      <PlatformIcon platform={status?.platform ?? "windows"} />
+                    </div>
+                    <div>
+                      <div className="text-sm font-semibold">
+                        {status?.deviceName ?? "This PC"}{" "}
+                        <span className="text-xs font-normal text-mutedMeta">
+                          (You)
+                        </span>
+                      </div>
+                      <div className="text-xs text-mutedMeta">
+                        {status?.tailscaleIp
+                          ? `Tailscale: ${status.tailscaleIp}:${status.listenPort}`
+                          : `Port ${status?.listenPort ?? 47820}`}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-online/15 px-2 py-0.5 text-[11px] font-medium text-online">
+                    <Wifi className="h-3 w-3" />
+                    Online
+                  </span>
+                </div>
+                <div className="mt-3 text-xs text-mutedMeta">
+                  {status?.localItemCount ?? 0} indexed item(s) · Downloads:{" "}
+                  <span className="text-ice/80">{status?.downloadDir ?? "Downloads/muxy"}</span>
+                </div>
+              </div>
+
+              {peers.map((peer) => (
+                <div
+                  key={peer.id}
+                  className="rounded-2xl border border-white/10 bg-slateCard/80 p-4"
+                >
+                  <div className="flex items-start justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-obsidian text-mutedMeta">
+                        <PlatformIcon platform={peer.platform} />
+                      </div>
+                      <div>
+                        <div className="text-sm font-semibold">{peer.name}</div>
+                        <div className="text-xs text-mutedMeta">
+                          {peer.addresses[0] ?? "No address"}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        peer.online
+                          ? "bg-online/15 text-online"
+                          : "bg-offline/25 text-mutedMeta"
+                      }`}
+                    >
+                      {peer.online ? (
+                        <Wifi className="h-3 w-3" />
+                      ) : (
+                        <WifiOff className="h-3 w-3" />
+                      )}
+                      {peer.online ? "Online" : "Offline"}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex items-center justify-between text-xs text-mutedMeta">
+                    <span>Last seen {formatRelativeTime(peer.lastSeenMs)}</span>
+                    <button
+                      onClick={() => handleRemovePeer(peer.id)}
+                      className="inline-flex items-center gap-1 text-red-300/80 hover:text-red-200"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Unpair
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* FOLDERS TAB */}
+        {activeTab === "folders" && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-bold">Shared Folders</h1>
+                <p className="text-sm text-mutedMeta">
+                  Add multiple folders tagged as Movies, Series, Anime, or Personal / Custom.
+                </p>
+              </div>
+              <button
+                onClick={handleScan}
+                disabled={busy}
+                className="inline-flex items-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+              >
+                <RefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} />
+                Scan Now
+              </button>
+            </div>
+
+            {scanReport && (
+              <div className="rounded-2xl border border-white/10 bg-slateSurface px-4 py-3 text-xs text-mutedMeta">
+                Scanned {scanReport.foldersScanned} folder(s) in{" "}
+                <span className="text-ice">{scanReport.durationMs} ms</span> ·{" "}
+                {scanReport.addedOrUpdated} updated ·{" "}
+                {scanReport.skippedUnchanged} unchanged · {scanReport.removed}{" "}
+                removed
+                {scanReport.errors.length > 0 && (
+                  <span className="ml-2 text-red-300">
+                    ({scanReport.errors.length} error(s))
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Add Folder */}
+            <section className="space-y-3 rounded-3xl border border-white/10 bg-slateCard p-5">
+              <div className="text-sm font-semibold">Add Folder</div>
+              <div className="grid gap-3 md:grid-cols-[1fr_1.6fr_180px_auto]">
+                <input
+                  value={folderLabel}
+                  onChange={(e) => setFolderLabel(e.target.value)}
+                  placeholder="Label (e.g. Anime)"
+                  className="rounded-full border border-white/10 bg-obsidian px-4 py-2 text-sm text-ice placeholder:text-mutedMeta focus:outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    placeholder="D:\Media\Anime"
+                    className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 text-sm text-ice placeholder:text-mutedMeta focus:outline-none"
+                  />
+                  <button
+                    onClick={handleBrowseFolder}
+                    className="rounded-full border border-white/15 px-3.5 py-2 text-xs text-ice hover:bg-white/10"
+                  >
+                    Browse
+                  </button>
+                </div>
+                <select
+                  value={folderCategory}
+                  onChange={(e) =>
+                    setFolderCategory(e.target.value as FolderCategory)
+                  }
+                  className="rounded-full border border-white/10 bg-obsidian px-4 py-2 text-sm text-ice focus:outline-none"
+                >
+                  {CATEGORIES.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleAddFolder}
+                  disabled={busy}
+                  className="inline-flex items-center justify-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                >
+                  <FolderPlus className="h-4 w-4" />
+                  Add
+                </button>
+              </div>
+            </section>
+
+            {/* Folder list + tree preview */}
+            <div className="space-y-4">
+              {folders.length === 0 ? (
+                <div className="rounded-3xl border border-dashed border-white/15 p-10 text-center text-sm text-mutedMeta">
+                  No shared folders added yet. Click <strong>Browse</strong> above
+                  to point Muxy at one or more folders.
+                </div>
+              ) : (
+                folders.map((folder) => {
+                  const files = catalog.filter(
+                    (c) => c.isLocal && c.folderId === folder.id,
+                  );
+                  return (
+                    <div
+                      key={folder.id}
+                      className="rounded-2xl border border-white/10 bg-slateSurface p-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <FolderOpen className="h-5 w-5 text-ice" />
+                          <div>
+                            <div className="flex items-center gap-2 text-sm font-semibold">
+                              <span>{folder.label}</span>
+                              <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] uppercase tracking-wider text-mutedMeta">
+                                {folder.category}
+                              </span>
+                            </div>
+                            <div className="text-xs text-mutedMeta">
+                              {folder.path} · {folder.itemCount} file(s)
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => handleRemoveFolder(folder.id)}
+                          className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Remove
+                        </button>
+                      </div>
+                      {files.length > 0 && (
+                        <div className="mt-3 max-h-56 space-y-1 overflow-y-auto border-t border-white/5 pt-3">
+                          {files.map((f) => (
+                            <div
+                              key={f.id}
+                              className="flex items-center justify-between rounded-lg px-2 py-1 text-xs hover:bg-white/5"
+                            >
+                              <span className="truncate font-mono text-ice/90">
+                                {f.relativePath}
+                              </span>
+                              <span className="ml-4 shrink-0 text-mutedMeta">
+                                {formatBytes(f.sizeBytes)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* HOME / MOVIES / SERIES / ANIME TABS */}
+        {(activeTab === "home" ||
+          activeTab === "movies" ||
+          activeTab === "series" ||
+          activeTab === "anime") && (
+          <div className="space-y-8">
+            {/* Hero / Detail Spotlight (Ref #2 + #3) */}
+            <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-slateSurface">
+              <div className="muxy-hero-fade px-8 py-10 md:px-12 md:py-14">
+                <div className="mb-4 flex flex-wrap items-center gap-2">
+                  <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium uppercase tracking-wider text-ice">
+                    {selected ? selected.category : "Muxy Library"}
+                  </span>
+                  {selected && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+                        selected.online
+                          ? "bg-online/15 text-online"
+                          : "bg-offline/25 text-mutedMeta"
+                      }`}
+                    >
+                      {selected.online ? (
+                        <span className="h-1.5 w-1.5 rounded-full bg-online" />
+                      ) : (
+                        <WifiOff className="h-3.5 w-3.5" />
+                      )}
+                      {selected.online
+                        ? `Online · ${selected.deviceName}`
+                        : `Offline · ${selected.deviceName} · ${formatRelativeTime(selected.lastSeenMs)}`}
+                    </span>
                   )}
                 </div>
-                <div className="p-3.5">
-                  <div className="truncate text-sm font-medium text-ice">
-                    {item.title}
-                  </div>
-                  <div className="mt-1 flex items-center justify-between text-xs text-mutedMeta">
-                    <span>{item.deviceName}</span>
-                    <span>{item.year}</span>
-                  </div>
+
+                <h1 className="max-w-2xl text-3xl font-bold tracking-tight md:text-5xl">
+                  {selected ? selected.title : "Ready to Index Your Media"}
+                </h1>
+                <p className="mt-3 max-w-xl text-sm leading-relaxed text-mutedMeta">
+                  {selected
+                    ? `${selected.relativePath} · ${formatBytes(selected.sizeBytes)} · ${selected.container?.toUpperCase() ?? "VIDEO"}`
+                    : "Add one or more folders in the Folders tab, or pair another Windows, Linux, or Android device in the Devices tab."}
+                </p>
+
+                <div className="mt-7 flex flex-wrap items-center gap-3">
+                  <button
+                    disabled={!selected || !selected.online}
+                    title="Direct Play video player arrives in Phase 2"
+                    className={`inline-flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold transition ${
+                      selected && selected.online
+                        ? "bg-ice text-obsidian hover:bg-white"
+                        : "cursor-not-allowed bg-white/10 text-mutedMeta"
+                    }`}
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    {!selected
+                      ? "Watch"
+                      : selected.online
+                        ? "Watch (Phase 2)"
+                        : "Device Offline"}
+                  </button>
+                  <button
+                    disabled={!selected || selected.isLocal}
+                    title="Resumable BLAKE3 transfer arrives in Phase 3"
+                    className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <ArrowDownToLine className="h-4 w-4" />
+                    Download
+                  </button>
+                  <button
+                    disabled={!selected}
+                    title="Temporary share link arrives in Phase 5"
+                    className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Share2 className="h-4 w-4" />
+                    Share Link
+                  </button>
+                  <button
+                    onClick={() => setActiveTab("folders")}
+                    className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10"
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    Folders
+                  </button>
                 </div>
-              </button>
-            ))}
+              </div>
+            </section>
+
+            {/* Common Library Grid */}
+            <section className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-semibold">
+                  {activeTab === "home"
+                    ? "All Devices Library"
+                    : `${activeTab[0].toUpperCase()}${activeTab.slice(1)}`}
+                </h2>
+                <span className="text-xs text-mutedMeta">
+                  {filteredCatalog.length} item(s)
+                </span>
+              </div>
+
+              {filteredCatalog.length === 0 ? (
+                <div className="rounded-3xl border border-dashed border-white/15 p-12 text-center">
+                  <Film className="mx-auto mb-3 h-8 w-8 text-mutedMeta" />
+                  <p className="text-sm text-mutedMeta">
+                    No media indexed yet. Open <strong>Folders</strong> to add a
+                    directory or <strong>Devices</strong> to pair another machine.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  {filteredCatalog.map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => setSelected(item)}
+                      className={`group relative overflow-hidden rounded-2xl border bg-slateCard text-left transition ${
+                        selected?.id === item.id
+                          ? "border-ice/50"
+                          : "border-white/10 hover:border-white/25"
+                      }`}
+                    >
+                      <div className="relative flex h-44 w-full items-center justify-center overflow-hidden">
+                        <div
+                          className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slateSurface via-[#2b3945] to-[#11171d] ${
+                            item.online ? "" : "muxy-offline-poster"
+                          }`}
+                        >
+                          <Film className="h-10 w-10 text-white/20" />
+                        </div>
+                        {!item.online && (
+                          <div className="absolute inset-0 flex items-center justify-center p-3">
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-obsidian/85 px-3 py-1 text-xs font-medium text-ice backdrop-blur-sm">
+                              <WifiOff className="h-3.5 w-3.5" />
+                              Offline · {item.deviceName}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <div className="p-3.5">
+                        <div className="truncate text-sm font-medium text-ice">
+                          {item.title}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between text-xs text-mutedMeta">
+                          <span className="truncate">{item.deviceName}</span>
+                          <span className="ml-2 shrink-0">
+                            {formatBytes(item.sizeBytes)}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
           </div>
-        </section>
+        )}
       </main>
     </div>
   );
