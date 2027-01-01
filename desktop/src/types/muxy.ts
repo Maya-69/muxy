@@ -37,6 +37,35 @@ export interface SharedFolder {
   itemCount: number;
 }
 
+export interface WatchProgress {
+  canonicalKey: string;
+  positionMs: number;
+  durationMs: number;
+  watched: boolean;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+}
+
+export interface SubtitleTrack {
+  id: string;
+  label: string;
+  format: string;
+  path: string;
+}
+
+export interface PlaybackSource {
+  itemId: string;
+  canonicalKey: string;
+  title: string;
+  streamUrl: string;
+  subtitles: SubtitleTrack[];
+  positionMs: number;
+  durationMs: number;
+  isLocal: boolean;
+  deviceName: string;
+  availableExternalPlayers: string[];
+}
+
 export interface CatalogEntry {
   id: string;
   canonicalKey: string;
@@ -55,6 +84,7 @@ export interface CatalogEntry {
   online: boolean;
   lastSeenMs: number;
   isLocal: boolean;
+  progress?: WatchProgress;
 }
 
 export interface PairingSession {

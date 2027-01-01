@@ -4,8 +4,10 @@ import type {
   FolderCategory,
   NodeStatus,
   PairingSession,
+  PlaybackSource,
   ScanReport,
   SharedFolder,
+  WatchProgress,
 } from "../types/muxy";
 
 function isTauri(): boolean {
@@ -37,6 +39,31 @@ export const muxyApi = {
   removePeer: (peerId: string) => call<void>("remove_peer", { peerId }),
   pingPeers: () => call<DeviceInfo[]>("ping_peers"),
   setDeviceName: (name: string) => call<void>("set_device_name", { name }),
+  getPlaybackSource: (itemId: string, deviceId: string) =>
+    call<PlaybackSource>("get_playback_source", { itemId, deviceId }),
+  saveWatchProgress: (
+    canonicalKey: string,
+    positionMs: number,
+    durationMs: number,
+  ) =>
+    call<WatchProgress>("save_watch_progress", {
+      canonicalKey,
+      positionMs: Math.floor(positionMs),
+      durationMs: Math.floor(durationMs),
+    }),
+  openExternalPlayer: (
+    player: string,
+    streamUrl: string,
+    startMs: number,
+    title: string,
+  ) =>
+    call<void>("open_external_player", {
+      player,
+      streamUrl,
+      startMs: Math.floor(startMs),
+      title,
+    }),
+  getLocalStreamToken: () => call<string>("get_local_stream_token"),
   pickFolder: async (): Promise<string | null> => {
     if (!isTauri()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -66,4 +93,13 @@ export function formatRelativeTime(ms: number): string {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }

@@ -17,13 +17,15 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { formatBytes, formatRelativeTime, muxyApi } from "./lib/api";
+import { formatBytes, formatDuration, formatRelativeTime, muxyApi } from "./lib/api";
+import { VideoPlayerModal } from "./components/VideoPlayerModal";
 import type {
   CatalogEntry,
   DeviceInfo,
   FolderCategory,
   NodeStatus,
   PairingSession,
+  PlaybackSource,
   ScanReport,
   SharedFolder,
 } from "./types/muxy";
@@ -63,6 +65,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanReport, setScanReport] = useState<ScanReport | null>(null);
+  const [activePlayback, setActivePlayback] = useState<PlaybackSource | null>(null);
 
   // Add folder form state
   const [folderLabel, setFolderLabel] = useState("");
@@ -235,6 +238,17 @@ export default function App() {
       setError(String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleWatch = async (entry: CatalogEntry) => {
+    if (!entry.online) return;
+    setError(null);
+    try {
+      const source = await muxyApi.getPlaybackSource(entry.id, entry.deviceId);
+      setActivePlayback(source);
+    } catch (err) {
+      setError(String(err));
     }
   };
 
@@ -667,7 +681,7 @@ export default function App() {
                 <div className="mt-7 flex flex-wrap items-center gap-3">
                   <button
                     disabled={!selected || !selected.online}
-                    title="Direct Play video player arrives in Phase 2"
+                    onClick={() => selected && void handleWatch(selected)}
                     className={`inline-flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold transition ${
                       selected && selected.online
                         ? "bg-ice text-obsidian hover:bg-white"
@@ -677,9 +691,13 @@ export default function App() {
                     <Play className="h-4 w-4 fill-current" />
                     {!selected
                       ? "Watch"
-                      : selected.online
-                        ? "Watch (Phase 2)"
-                        : "Device Offline"}
+                      : !selected.online
+                        ? "Device Offline"
+                        : selected.progress &&
+                            !selected.progress.watched &&
+                            selected.progress.positionMs > 5000
+                          ? `Resume · ${formatDuration(selected.progress.positionMs)}`
+                          : "Watch"}
                   </button>
                   <button
                     disabled={!selected || selected.isLocal}
@@ -757,6 +775,29 @@ export default function App() {
                             </span>
                           </div>
                         )}
+                        {item.progress && item.progress.watched && (
+                          <span className="absolute right-2 top-2 rounded-full bg-online/90 px-2 py-0.5 text-[10px] font-semibold text-obsidian">
+                            Watched
+                          </span>
+                        )}
+                        {item.progress &&
+                          !item.progress.watched &&
+                          item.progress.durationMs > 0 &&
+                          item.progress.positionMs > 5000 && (
+                            <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60">
+                              <div
+                                className="h-full bg-ice"
+                                style={{
+                                  width: `${Math.min(
+                                    100,
+                                    (item.progress.positionMs /
+                                      item.progress.durationMs) *
+                                      100,
+                                  )}%`,
+                                }}
+                              />
+                            </div>
+                          )}
                       </div>
                       <div className="p-3.5">
                         <div className="truncate text-sm font-medium text-ice">
@@ -777,6 +818,14 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {activePlayback && (
+        <VideoPlayerModal
+          source={activePlayback}
+          onClose={() => setActivePlayback(null)}
+          onProgressSaved={() => void refreshAll()}
+        />
+      )}
     </div>
   );
 }
