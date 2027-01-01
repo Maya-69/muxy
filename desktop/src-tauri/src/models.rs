@@ -3,6 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 47820;
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Peer stays Online if any inbound OR outbound heartbeat succeeded within this window.
+pub const PEER_ONLINE_TTL_MS: i64 = 18_000;
+
+pub fn is_peer_fresh(last_seen_ms: i64, now: i64) -> bool {
+    last_seen_ms > 0 && now.saturating_sub(last_seen_ms) <= PEER_ONLINE_TTL_MS
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()

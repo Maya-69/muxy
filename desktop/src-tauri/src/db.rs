@@ -1,6 +1,6 @@
 use crate::models::{
-    now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity, MediaItem,
-    Platform, SharedFolder, StoredPeer, WatchProgress, DEFAULT_PORT,
+    is_peer_fresh, now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity,
+    MediaItem, Platform, SharedFolder, StoredPeer, WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -422,7 +422,8 @@ impl Database {
                 online: if is_local {
                     true
                 } else {
-                    p_online.unwrap_or(0) != 0
+                    let seen = p_seen.unwrap_or(0);
+                    p_online.unwrap_or(0) != 0 && is_peer_fresh(seen, now)
                 },
                 last_seen_ms: if is_local {
                     now
@@ -515,18 +516,21 @@ impl Database {
                     catalog_cursor_ms, version, can_host
              FROM peers ORDER BY online DESC, name COLLATE NOCASE ASC",
         )?;
+        let now = now_ms();
         let rows = stmt.query_map([], |r| {
             let plat: String = r.get(2)?;
             let addrs_json: String = r.get(3)?;
             let addresses: Vec<String> = serde_json::from_str(&addrs_json).unwrap_or_default();
+            let last_seen_ms: i64 = r.get(6)?;
+            let raw_online = r.get::<_, i64>(5)? != 0;
             Ok(StoredPeer {
                 info: DeviceInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     platform: Platform::from_str_lossy(&plat),
                     addresses,
-                    online: r.get::<_, i64>(5)? != 0,
-                    last_seen_ms: r.get(6)?,
+                    online: raw_online && is_peer_fresh(last_seen_ms, now),
+                    last_seen_ms,
                     version: r.get(8)?,
                     can_host: r.get::<_, i64>(9)? != 0,
                 },
@@ -577,6 +581,18 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    /// Marks peer offline only if no inbound/outbound heartbeat arrived within PEER_ONLINE_TTL_MS.
+    /// Prevents outgoing probes to non-hosting phones from clobbering active inbound heartbeats.
+    pub fn mark_peer_offline_if_stale(&self, peer_id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = now_ms() - crate::models::PEER_ONLINE_TTL_MS;
+        let changed = conn.execute(
+            "UPDATE peers SET online=0 WHERE id=?1 AND last_seen_ms < ?2",
+            params![peer_id, cutoff],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn set_peer_cursor(&self, peer_id: &str, cursor_ms: i64) -> rusqlite::Result<()> {
@@ -823,5 +839,30 @@ mod tests {
 
         assert!(db.upsert_progress_lww(&tie_winner).unwrap());
         assert_eq!(db.get_progress("hash:movie1").unwrap().unwrap().position_ms, 60_000);
+    }
+
+    #[test]
+    fn recent_inbound_heartbeat_prevents_false_offline_flap() {
+        let db = Database::open_in_memory().unwrap();
+        let peer = DeviceInfo {
+            id: "vivo".into(),
+            name: "vivo I2304".into(),
+            platform: Platform::Android,
+            online: true,
+            last_seen_ms: now_ms(),
+            addresses: vec!["100.88.208.60:47820".into()],
+            can_host: false,
+            version: "0.1.0-alpha.1".into(),
+        };
+        db.upsert_peer(&peer, "tok-v").unwrap();
+
+        // Outgoing probe fails, but inbound heartbeat arrived moments ago -> stays Online
+        assert!(!db.mark_peer_offline_if_stale("vivo").unwrap());
+        assert!(db.find_peer_by_id("vivo").unwrap().unwrap().info.online);
+
+        // Once last_seen_ms is older than TTL -> transitions cleanly to Offline
+        db.set_peer_status("vivo", true, Some(now_ms() - crate::models::PEER_ONLINE_TTL_MS - 1_000)).unwrap();
+        assert!(db.mark_peer_offline_if_stale("vivo").unwrap());
+        assert!(!db.find_peer_by_id("vivo").unwrap().unwrap().info.online);
     }
 }

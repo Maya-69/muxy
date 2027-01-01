@@ -324,7 +324,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                         deviceId = ownerId,
                         deviceName = if (isLocal) localName else (c.getString(12) ?: "Unknown"),
                         devicePlatform = if (isLocal) "android" else (c.getString(13) ?: "linux"),
-                        online = if (isLocal) true else c.getInt(14) != 0,
+                        online = if (isLocal) true else (c.getInt(14) != 0 && MuxyDefaults.isPeerFresh(c.getLong(15))),
                         lastSeenMs = if (isLocal) System.currentTimeMillis() else c.getLong(15),
                         isLocal = isLocal,
                         progress = progress
@@ -394,6 +394,7 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
             while (c.moveToNext()) {
                 val arr = JSONArray(c.getString(3))
                 val addrs = (0 until arr.length()).map { arr.getString(it) }
+                val lastSeen = c.getLong(6)
                 out.add(
                     PeerDevice(
                         id = c.getString(0),
@@ -401,8 +402,8 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                         platform = c.getString(2),
                         addresses = addrs,
                         authToken = c.getString(4),
-                        online = c.getInt(5) != 0,
-                        lastSeenMs = c.getLong(6),
+                        online = c.getInt(5) != 0 && MuxyDefaults.isPeerFresh(lastSeen),
+                        lastSeenMs = lastSeen,
                         catalogCursorMs = c.getLong(7),
                         version = c.getString(8)
                     )
@@ -427,6 +428,14 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
                 arrayOf<Any>(if (online) 1 else 0, peerId)
             )
         }
+    }
+
+    fun markPeerOfflineIfStale(peerId: String) {
+        val cutoff = System.currentTimeMillis() - MuxyDefaults.PEER_ONLINE_TTL_MS
+        writableDatabase.execSQL(
+            "UPDATE peers SET online=0 WHERE id=? AND last_seen_ms < ?",
+            arrayOf<Any>(peerId, cutoff)
+        )
     }
 
     fun setPeerCursor(peerId: String, cursorMs: Long) {

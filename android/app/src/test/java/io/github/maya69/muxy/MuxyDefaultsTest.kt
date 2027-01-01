@@ -23,4 +23,13 @@ class MuxyDefaultsTest {
         assertEquals("http://100.100.56.1:9000", MuxyPeerClient.normalizeBaseUrl("100.100.56.1:9000"))
         assertEquals("https://muxy.example.com", MuxyPeerClient.normalizeBaseUrl("https://muxy.example.com/"))
     }
+
+    @Test
+    fun evaluatesPeerFreshnessWithTtl() {
+        val now = 100_000L
+        assertEquals(true, MuxyDefaults.isPeerFresh(now - 2_000L, now))
+        assertEquals(true, MuxyDefaults.isPeerFresh(now - MuxyDefaults.PEER_ONLINE_TTL_MS, now))
+        assertEquals(false, MuxyDefaults.isPeerFresh(now - MuxyDefaults.PEER_ONLINE_TTL_MS - 1L, now))
+        assertEquals(false, MuxyDefaults.isPeerFresh(0L, now))
+    }
 }

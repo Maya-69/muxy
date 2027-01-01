@@ -5,20 +5,48 @@ use crate::models::{
 };
 use std::net::UdpSocket;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const TAILSCALE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn tailscale_cache() -> &'static Mutex<Option<(Instant, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
 pub fn detect_tailscale_ip() -> Option<String> {
-    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
-    if !out.status.success() {
-        return None;
+    if let Ok(guard) = tailscale_cache().lock() {
+        if let Some((at, ref cached)) = *guard {
+            if at.elapsed() < TAILSCALE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
     }
-    let ip = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && line.contains('.'))?
-        .to_string();
-    Some(ip)
+
+    let mut cmd = Command::new("tailscale");
+    cmd.args(["ip", "-4"]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let result = cmd.output().ok().and_then(|out| {
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && line.contains('.'))
+            .map(str::to_string)
+    });
+
+    if let Ok(mut guard) = tailscale_cache().lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
 }
 
 pub fn detect_lan_ips() -> Vec<String> {
@@ -192,7 +220,7 @@ pub async fn sync_single_peer(
         }
     }
 
-    let _ = db.set_peer_status(peer_id, false, None);
+    let _ = db.mark_peer_offline_if_stale(peer_id);
     false
 }
 

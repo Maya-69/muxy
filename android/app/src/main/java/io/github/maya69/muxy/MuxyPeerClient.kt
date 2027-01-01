@@ -189,7 +189,7 @@ object MuxyPeerClient {
             } catch (_: Exception) {
             }
         }
-        db.setPeerStatus(peer.id, false, null)
+        db.markPeerOfflineIfStale(peer.id)
         return false
     }
 

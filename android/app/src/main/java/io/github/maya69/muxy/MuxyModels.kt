@@ -4,6 +4,10 @@ object MuxyDefaults {
     const val DEFAULT_PORT = 47820
     const val PROTOCOL_VERSION = 1
     const val DEFAULT_DOWNLOAD_FOLDER = "Downloads/muxy"
+    const val PEER_ONLINE_TTL_MS = 18_000L
+
+    fun isPeerFresh(lastSeenMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean =
+        lastSeenMs > 0L && (nowMs - lastSeenMs) <= PEER_ONLINE_TTL_MS
 
     val VIDEO_EXTENSIONS = setOf(
         "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "flv", "wmv"
