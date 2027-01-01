@@ -30,7 +30,7 @@ export interface UiPreferences {
 }
 
 export const DEFAULT_UI_PREFS: UiPreferences = {
-  themeId: "midnight-gold",
+  themeId: "obsidian-ice",
   motion: "fluid",
   radius: "soft",
   heroLayout: "carousel",

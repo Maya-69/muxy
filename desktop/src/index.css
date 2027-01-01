@@ -3,19 +3,19 @@
 @tailwind utilities;
 
 :root {
-  /* Default: Midnight Gold (Reference Image 1) */
-  --mx-bg-rgb: 17 22 28;
-  --mx-sidebar-rgb: 14 19 24;
-  --mx-surface-rgb: 24 31 39;
-  --mx-card-rgb: 32 41 51;
-  --mx-text-rgb: 241 245 249;
-  --mx-muted-rgb: 143 156 171;
-  --mx-accent-rgb: 245 196 81;
-  --mx-accent-ink-rgb: 17 22 28;
+  /* Default: Obsidian Ice (user selections persist in localStorage) */
+  --mx-bg-rgb: 13 16 20;
+  --mx-sidebar-rgb: 10 13 17;
+  --mx-surface-rgb: 22 27 34;
+  --mx-card-rgb: 31 39 49;
+  --mx-text-rgb: 230 237 243;
+  --mx-muted-rgb: 141 152 165;
+  --mx-accent-rgb: 230 237 243;
+  --mx-accent-ink-rgb: 13 16 20;
   --mx-online-rgb: 74 222 128;
   --mx-offline-rgb: 107 114 128;
-  --mx-glow-a: 245 158 11;
-  --mx-glow-b: 56 189 248;
+  --mx-glow-a: 148 163 184;
+  --mx-glow-b: 96 165 250;
   --mx-ambient-opacity: 0.62;
   --mx-radius: 18px;
   --mx-radius-lg: 24px;

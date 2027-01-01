@@ -111,8 +111,20 @@ export const muxyApi = {
     }),
   clearMetadataMatch: (itemId: string) =>
     call<void>("clear_metadata_match", { itemId }),
-  mpvPlay: (itemId: string, deviceId: string) =>
-    call<MpvState>("mpv_play", { itemId, deviceId }),
+  getPeerFolders: (peerId: string) =>
+    call<SharedFolder[]>("get_peer_folders", { peerId }),
+  mpvPlay: (
+    itemId: string,
+    deviceId: string,
+    bounds?: { x: number; y: number; width: number; height: number },
+  ) => call<MpvState>("mpv_play", { itemId, deviceId, bounds: bounds ?? null }),
+  mpvSetBounds: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    visible: boolean,
+  ) => call<void>("mpv_set_bounds", { x, y, width, height, visible }),
   mpvStatus: () => call<MpvState>("mpv_status"),
   mpvCommand: (action: string, value?: unknown) =>
     call<MpvState>("mpv_command", { action, value: value ?? null }),

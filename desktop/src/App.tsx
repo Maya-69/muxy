@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowDownToLine,
   ArrowLeftRight,
@@ -15,10 +14,8 @@ import {
   Home,
   Laptop,
   MonitorSmartphone,
-  Palette,
   Pause,
   Play,
-  QrCode,
   RefreshCw,
   Search,
   Settings,
@@ -30,7 +27,6 @@ import {
   Trash2,
   Tv,
   UserRound,
-  Wifi,
   WifiOff,
   X,
 } from "lucide-react";
@@ -38,14 +34,14 @@ import {
   formatBytes,
   formatDuration,
   formatEta,
-  formatRelativeTime,
   formatSpeed,
   muxyApi,
 } from "./lib/api";
+import { DevicesView } from "./components/DevicesView";
 import { FixMatchModal } from "./components/FixMatchModal";
 import { HeroCarousel } from "./components/HeroCarousel";
+import { SettingsView } from "./components/SettingsView";
 import { TheaterPlayerView } from "./components/TheaterPlayerView";
-import { ThemeLabDrawer } from "./components/ThemeLabDrawer";
 import {
   applyUiPrefsToDom,
   loadUiPrefs,
@@ -114,9 +110,8 @@ function PlatformIcon({ platform }: { platform: DeviceInfo["platform"] }) {
 }
 
 export default function App() {
-  // Live UI Theme & Layout Lab state
+  // Appearance preferences (default Obsidian Ice, persisted locally)
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPrefs());
-  const [showThemeLab, setShowThemeLab] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>("home");
   const [search, setSearch] = useState("");
@@ -150,8 +145,6 @@ export default function App() {
 
   // Pairing state
   const [pairing, setPairing] = useState<PairingSession | null>(null);
-  const [remoteAddr, setRemoteAddr] = useState("");
-  const [remotePin, setRemotePin] = useState("");
   const [pairNotice, setPairNotice] = useState<string | null>(null);
 
   // Apply live CSS tokens whenever user tweaks UI Lab
@@ -386,8 +379,8 @@ export default function App() {
     }
   };
 
-  const handlePairRemote = async () => {
-    if (!remoteAddr.trim() || remotePin.trim().length !== 6) {
+  const handlePairRemote = async (addr: string, pin: string) => {
+    if (!addr.trim() || pin.trim().length !== 6) {
       setError("Enter the remote Tailscale/LAN address and 6-digit PIN.");
       return;
     }
@@ -395,10 +388,8 @@ export default function App() {
     setError(null);
     setPairNotice(null);
     try {
-      const device = await muxyApi.pairWithPeer(remoteAddr, remotePin);
+      const device = await muxyApi.pairWithPeer(addr, pin);
       setPairNotice(`Paired with ${device.name}.`);
-      setRemoteAddr("");
-      setRemotePin("");
       await refreshAll();
     } catch (err) {
       setError(String(err));
@@ -434,9 +425,23 @@ export default function App() {
 
   // Hybrid inline theater launcher:
   // - HTML5-friendly formats (MP4/WebM) open inline with real-time 15fps Ambilight halo
-  // - MKV/AVI/etc. (or forced mpv) open mpv GPU Direct Play + inline Ambient Theater controls
-  const launchMpvTheater = async (entry: CatalogEntry) => {
-    const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId);
+  // - MKV/AVI/etc. (or forced mpv) open embedded mpv GPU Direct Play right inside the window!
+  const launchMpvTheater = async (
+    entry: CatalogEntry,
+    bounds?: { x: number; y: number; width: number; height: number },
+  ) => {
+    // Estimate initial theater slot bounds so mpv embeds immediately with zero popup flash
+    const dpr = window.devicePixelRatio || 1;
+    const sidebarW = window.innerWidth >= 768 ? 240 : 0;
+    const availW = Math.min(1024, Math.max(480, window.innerWidth - sidebarW - 96));
+    const slotH = Math.round((availW * 9) / 16);
+    const estBounds = bounds ?? {
+      x: Math.round((sidebarW + (window.innerWidth - sidebarW - availW) / 2) * dpr),
+      y: Math.round(180 * dpr),
+      width: Math.round(availW * dpr),
+      height: Math.round(slotH * dpr),
+    };
+    const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId, estBounds);
     setTheater({ entry, mode: "mpv", source: null, mpvInitial: mpv });
   };
 
@@ -756,20 +761,6 @@ export default function App() {
 
           {/* Right Action Pills */}
           <div className="flex items-center gap-2">
-            {/* Live UI Lab Switcher Button */}
-            <button
-              onClick={() => setShowThemeLab((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition ${
-                showThemeLab
-                  ? "border-accent/60 bg-accent text-accentInk"
-                  : "border-white/10 bg-slateSurface text-ice hover:border-accent/50"
-              }`}
-              title="Open live Theme & Animation Lab"
-            >
-              <Palette className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">UI Lab</span>
-            </button>
-
             <button
               onClick={() => navigate("transfers")}
               className="relative flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-slateSurface text-mutedMeta transition hover:text-ice"
@@ -847,7 +838,7 @@ export default function App() {
                   setTheater(null);
                   void refreshAll();
                 }}
-                onSwitchToMpv={(entry) => void launchMpvTheater(entry)}
+                onSwitchToMpv={(entry, bounds) => void launchMpvTheater(entry, bounds)}
                 onProgressSaved={() => void refreshAll()}
               />
             ) : (
@@ -1314,185 +1305,21 @@ export default function App() {
                   </div>
                 )}
 
-                {/* DEVICES TAB */}
+                {/* DEVICES TAB (Clean paired list -> Click for detail & linked folders -> + Add Device modal) */}
                 {activeTab === "devices" && (
-                  <div className="space-y-6 muxy-enter">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <h1 className="text-2xl font-bold">Devices & Pairing</h1>
-                        <p className="text-sm text-mutedMeta">
-                          Pair Windows, Linux, and Android once over LAN or
-                          Tailscale.
-                        </p>
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          onClick={handleGeneratePin}
-                          className="inline-flex items-center gap-2 rounded-full bg-accent px-5 py-2 text-xs font-semibold text-accentInk hover:opacity-90"
-                        >
-                          <QrCode className="h-4 w-4" />
-                          Show QR / PIN
-                        </button>
-                        <button
-                          onClick={handlePingPeers}
-                          disabled={busy}
-                          className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-slateSurface px-4 py-2 text-xs text-ice hover:bg-white/10 disabled:opacity-50"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          Refresh
-                        </button>
-                      </div>
-                    </div>
-
-                    {pairing && (
-                      <section className="muxy-card-surface grid gap-6 border border-white/10 p-6 md:grid-cols-[auto_1fr]">
-                        <div className="flex items-center justify-center rounded-mx bg-white p-4">
-                          <QRCodeSVG value={pairing.qrPayload} size={172} />
-                        </div>
-                        <div className="space-y-3">
-                          <div className="text-xs font-medium uppercase tracking-wider text-mutedMeta">
-                            Active Pairing Code (expires in 5 min)
-                          </div>
-                          <div className="font-mono text-4xl font-bold tracking-[0.25em] text-accent">
-                            {pairing.pin}
-                          </div>
-                          <div className="space-y-1 text-xs text-mutedMeta">
-                            <div>
-                              Addresses:{" "}
-                              <span className="text-ice">
-                                {pairing.addresses.join(" · ") ||
-                                  `127.0.0.1:${pairing.port}`}
-                              </span>
-                            </div>
-                            <div>
-                              Scan the QR code from Muxy Android, or enter the
-                              address and 6-digit PIN on the other device.
-                            </div>
-                          </div>
-                        </div>
-                      </section>
-                    )}
-
-                    <section className="rounded-mxLg border border-white/10 bg-slateSurface p-5">
-                      <h2 className="mb-3 text-sm font-semibold">
-                        Pair With Another Device
-                      </h2>
-                      <div className="flex flex-col gap-3 sm:flex-row">
-                        <input
-                          value={remoteAddr}
-                          onChange={(e) => setRemoteAddr(e.target.value)}
-                          placeholder="Tailscale or LAN IP (e.g. 100.x.x.x:47820)"
-                          className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice placeholder:text-mutedMeta focus:border-accent/50 focus:outline-none"
-                        />
-                        <input
-                          value={remotePin}
-                          onChange={(e) =>
-                            setRemotePin(
-                              e.target.value.replace(/\D/g, "").slice(0, 6),
-                            )
-                          }
-                          placeholder="6-digit PIN"
-                          className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 font-mono text-xs tracking-widest text-ice placeholder:text-mutedMeta focus:border-accent/50 focus:outline-none sm:w-40"
-                        />
-                        <button
-                          onClick={handlePairRemote}
-                          disabled={busy}
-                          className="rounded-full bg-ice px-6 py-2 text-xs font-semibold text-obsidian hover:bg-accent hover:text-accentInk disabled:opacity-50"
-                        >
-                          Pair
-                        </button>
-                      </div>
-                      {pairNotice && (
-                        <p className="mt-2 text-xs text-online">{pairNotice}</p>
-                      )}
-                    </section>
-
-                    <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-                      <div className="muxy-card-surface border border-online/25 p-4">
-                        <div className="flex items-start justify-between">
-                          <div className="flex items-center gap-3">
-                            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-obsidian text-accent">
-                              <PlatformIcon
-                                platform={status?.platform ?? "windows"}
-                              />
-                            </div>
-                            <div>
-                              <div className="text-sm font-semibold">
-                                {status?.deviceName ?? "This PC"}{" "}
-                                <span className="text-xs font-normal text-mutedMeta">
-                                  (You)
-                                </span>
-                              </div>
-                              <div className="text-xs text-mutedMeta">
-                                {status?.tailscaleIp
-                                  ? `Tailscale: ${status.tailscaleIp}:${status.listenPort}`
-                                  : `Port ${status?.listenPort ?? 47820}`}
-                              </div>
-                            </div>
-                          </div>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-online/15 px-2 py-0.5 text-[11px] font-medium text-online">
-                            <Wifi className="h-3 w-3" />
-                            Online
-                          </span>
-                        </div>
-                        <div className="mt-3 text-xs text-mutedMeta">
-                          {status?.localItemCount ?? 0} indexed item(s) ·{" "}
-                          <span className="text-ice/80">
-                            {status?.downloadDir ?? "Downloads/muxy"}
-                          </span>
-                        </div>
-                      </div>
-
-                      {peers.map((peer) => (
-                        <div
-                          key={peer.id}
-                          className="muxy-card-surface border border-white/10 p-4"
-                        >
-                          <div className="flex items-start justify-between">
-                            <div className="flex items-center gap-3">
-                              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-obsidian text-mutedMeta">
-                                <PlatformIcon platform={peer.platform} />
-                              </div>
-                              <div>
-                                <div className="text-sm font-semibold">
-                                  {peer.name}
-                                </div>
-                                <div className="text-xs text-mutedMeta">
-                                  {peer.addresses[0] ?? "No address"}
-                                </div>
-                              </div>
-                            </div>
-                            <span
-                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                                peer.online
-                                  ? "bg-online/15 text-online"
-                                  : "bg-offline/25 text-mutedMeta"
-                              }`}
-                            >
-                              {peer.online ? (
-                                <Wifi className="h-3 w-3" />
-                              ) : (
-                                <WifiOff className="h-3 w-3" />
-                              )}
-                              {peer.online ? "Online" : "Offline"}
-                            </span>
-                          </div>
-                          <div className="mt-3 flex items-center justify-between text-xs text-mutedMeta">
-                            <span>
-                              Last seen {formatRelativeTime(peer.lastSeenMs)}
-                            </span>
-                            <button
-                              onClick={() => handleRemovePeer(peer.id)}
-                              className="inline-flex items-center gap-1 text-red-300/80 hover:text-red-200"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Unpair
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                  <DevicesView
+                    status={status}
+                    selfFolders={folders}
+                    catalog={catalog}
+                    peers={peers}
+                    pairing={pairing}
+                    pairNotice={pairNotice}
+                    busy={busy}
+                    onGeneratePin={() => void handleGeneratePin()}
+                    onPairRemote={handlePairRemote}
+                    onPingPeers={() => void handlePingPeers()}
+                    onRemovePeer={handleRemovePeer}
+                  />
                 )}
 
                 {/* FOLDERS TAB */}
@@ -1659,158 +1486,27 @@ export default function App() {
                   </div>
                 )}
 
-                {/* SETTINGS TAB */}
+                {/* SETTINGS TAB (Organized sections with built-in Appearance / UI Lab!) */}
                 {activeTab === "settings" && (
-                  <div className="space-y-6 muxy-enter">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <h1 className="text-2xl font-bold">Settings</h1>
-                        <p className="text-sm text-mutedMeta">
-                          Appearance, local metadata API keys, thumbnails, and
-                          library tools.
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => setShowThemeLab(true)}
-                        className="inline-flex items-center gap-2 rounded-full bg-accent px-5 py-2 text-xs font-semibold text-accentInk hover:opacity-90"
-                      >
-                        <Palette className="h-4 w-4" />
-                        Open UI Lab
-                      </button>
-                    </div>
-
-                    <section className="muxy-card-surface space-y-4 border border-white/10 p-6">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Settings className="h-5 w-5 text-accent" />
-                          <h2 className="text-base font-semibold">
-                            Metadata & Artwork
-                          </h2>
-                        </div>
-                        <span
-                          className={`rounded-full px-3 py-1 text-xs font-medium ${
-                            settings?.tmdbConfigured
-                              ? "bg-online/15 text-online"
-                              : "bg-amber-500/15 text-amber-300"
-                          }`}
-                        >
-                          {settings?.tmdbConfigured
-                            ? `TMDB Key Active (${settings.tmdbSource})`
-                            : "TMDB Key Required for Movies / Series"}
-                        </span>
-                      </div>
-
-                      <p className="text-xs leading-relaxed text-mutedMeta">
-                        <strong>Anime (AniList GraphQL)</strong> fetches posters,
-                        banners, ratings, and overviews with{" "}
-                        <strong>zero API key</strong>. For{" "}
-                        <strong>Movies & Series</strong>, add your free{" "}
-                        <span className="text-ice">TMDB v3 API key</span> below —
-                        stored locally in SQLite and ignored by Git.
-                      </p>
-
-                      <div className="flex flex-col gap-3 sm:flex-row">
-                        <input
-                          type="password"
-                          value={tmdbKeyInput}
-                          onChange={(e) => setTmdbKeyInput(e.target.value)}
-                          placeholder={
-                            settings?.tmdbConfigured
-                              ? "Enter new TMDB key to replace (or blank to clear)"
-                              : "Paste your TMDB v3 API key..."
-                          }
-                          className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice placeholder:text-mutedMeta focus:outline-none"
-                        />
-                        <button
-                          onClick={() => void handleSaveTmdbKey()}
-                          disabled={busy}
-                          className="rounded-full bg-ice px-5 py-2 text-xs font-semibold text-obsidian hover:bg-accent hover:text-accentInk disabled:opacity-50"
-                        >
-                          Save Key
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-                        <div className="text-xs text-mutedMeta">
-                          Local video thumbnails (<strong>ffmpeg</strong>):{" "}
-                          <span
-                            className={
-                              settings?.ffmpegAvailable
-                                ? "text-online"
-                                : "text-amber-300"
-                            }
-                          >
-                            {settings?.ffmpegAvailable
-                              ? "Detected"
-                              : "Not found in PATH"}
-                          </span>
-                        </div>
-                        <div className="flex gap-2">
-                          <button
-                            onClick={() => void handleEnrichMetadata(false)}
-                            disabled={enriching}
-                            className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/50 px-4 py-2 text-xs text-ice hover:bg-white/10 disabled:opacity-50"
-                          >
-                            <Sparkles
-                              className={`h-3.5 w-3.5 ${
-                                enriching ? "animate-pulse" : ""
-                              }`}
-                            />
-                            {enriching ? "Enriching..." : "Enrich Missing"}
-                          </button>
-                          <button
-                            onClick={() => void handleEnrichMetadata(true)}
-                            disabled={enriching}
-                            className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-xs font-semibold text-accentInk hover:opacity-90 disabled:opacity-50"
-                          >
-                            Refresh All Artwork
-                          </button>
-                        </div>
-                      </div>
-
-                      {enrichReport && (
-                        <div className="rounded-mxSm border border-white/10 bg-obsidian/50 px-4 py-3 text-xs text-mutedMeta">
-                          Matched{" "}
-                          <strong className="text-ice">
-                            {enrichReport.enriched}
-                          </strong>{" "}
-                          · Thumbnails{" "}
-                          <strong className="text-ice">
-                            {enrichReport.thumbnails}
-                          </strong>{" "}
-                          · Skipped{" "}
-                          <strong className="text-ice">
-                            {enrichReport.skipped}
-                          </strong>
-                          {enrichReport.tmdbKeyMissing && (
-                            <span className="ml-2 text-amber-300">
-                              (TMDB key missing — skipped Movies/Series lookup)
-                            </span>
-                          )}
-                          {enrichReport.errors.length > 0 && (
-                            <div className="mt-1 text-red-300">
-                              {enrichReport.errors.slice(0, 3).join(" · ")}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </section>
-                  </div>
+                  <SettingsView
+                    prefs={uiPrefs}
+                    onPrefsChange={setUiPrefs}
+                    settings={settings}
+                    status={status}
+                    tmdbKeyInput={tmdbKeyInput}
+                    onTmdbKeyInputChange={setTmdbKeyInput}
+                    onSaveTmdbKey={() => void handleSaveTmdbKey()}
+                    onEnrichMetadata={(force) => void handleEnrichMetadata(force)}
+                    enriching={enriching}
+                    enrichReport={enrichReport}
+                    busy={busy}
+                  />
                 )}
               </>
             )}
           </div>
         </main>
       </div>
-
-      {/* Live UI Lab Switcher */}
-      {showThemeLab && (
-        <ThemeLabDrawer
-          prefs={uiPrefs}
-          onChange={setUiPrefs}
-          onClose={() => setShowThemeLab(false)}
-        />
-      )}
 
       {fixMatchEntry && (
         <FixMatchModal
