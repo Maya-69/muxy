@@ -42,4 +42,18 @@ class MuxyPhase2Test {
         assertEquals("12:34", MuxyStreamHelpers.formatDuration(754_000))
         assertEquals("1:02:03", MuxyStreamHelpers.formatDuration(3_723_000))
     }
+
+    @Test
+    fun parsesValidMuxyQrPayload() {
+        val raw = """{"app":"muxy","v":1,"deviceName":"Gaming PC","pin":"668488","port":47820,"addresses":["100.100.56.1:47820","192.168.1.50"]}"""
+        val res = MuxyPeerClient.parseQrPayload(raw)
+        assertTrue(res.isSuccess)
+        val qr = res.getOrThrow()
+        assertEquals("668488", qr.pin)
+        assertEquals("Gaming PC", qr.deviceName)
+        assertEquals(listOf("100.100.56.1:47820", "192.168.1.50:47820"), qr.addresses)
+
+        assertTrue(MuxyPeerClient.parseQrPayload("""{"app":"other","pin":"123456"}""").isFailure)
+        assertTrue(MuxyPeerClient.parseQrPayload("""{"app":"muxy","pin":"12","addresses":["100.1.1.1"]}""").isFailure)
+    }
 }

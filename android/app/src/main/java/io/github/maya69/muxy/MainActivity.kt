@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -67,6 +69,8 @@ import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -244,6 +248,25 @@ private fun MuxyApp(db: MuxyDb) {
         }
     }
 
+    val qrScanner = rememberLauncherForActivityResult(contract = ScanContract()) { result ->
+        val raw = result.contents ?: return@rememberLauncherForActivityResult
+        val parsed = MuxyPeerClient.parseQrPayload(raw)
+        parsed.onFailure {
+            statusText = it.message ?: "Invalid QR code."
+        }.onSuccess { qr ->
+            statusText = "Pairing with ${qr.deviceName}..."
+            scope.launch {
+                val pairRes = withContext(Dispatchers.IO) { MuxyPeerClient.pairFromQr(db, qr) }
+                pairRes.onSuccess { dev ->
+                    statusText = "Paired with ${dev.name}"
+                    reload()
+                }.onFailure { err ->
+                    statusText = err.message ?: "Could not reach ${qr.deviceName}."
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         reload()
     }
@@ -252,7 +275,9 @@ private fun MuxyApp(db: MuxyDb) {
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(Color(0xFF182026), SlateSurface, Obsidian)))
-            .padding(top = 42.dp, bottom = 18.dp, start = 18.dp, end = 18.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(top = 12.dp, bottom = 14.dp, start = 18.dp, end = 18.dp)
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(bottom = 76.dp)) {
             // Header
@@ -360,6 +385,16 @@ private fun MuxyApp(db: MuxyDb) {
                             hostRunning = true
                             statusText = "Host service started on port ${MuxyDefaults.DEFAULT_PORT}"
                         }
+                    },
+                    onScanQr = {
+                        qrScanner.launch(
+                            ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("Scan the QR code shown on Muxy Desktop / Linux")
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            }
+                        )
                     },
                     onGeneratePin = {
                         val pin = "%06d".format(SecureRandom().nextInt(1_000_000))
@@ -741,6 +776,7 @@ private fun DevicesView(
     onRemoteAddressChange: (String) -> Unit,
     onRemotePinChange: (String) -> Unit,
     onToggleHost: () -> Unit,
+    onScanQr: () -> Unit,
     onGeneratePin: () -> Unit,
     onPairRemote: () -> Unit,
     onPingAll: () -> Unit,
@@ -755,24 +791,33 @@ private fun DevicesView(
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onToggleHost,
+                    onClick = onScanQr,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
-                    Text(if (hostRunning) "Stop Host" else "Start Host", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Scan QR from PC / Linux", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
-                OutlinedButton(
-                    onClick = onGeneratePin,
-                    shape = CircleShape,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("PIN / QR", color = Ice, fontSize = 12.sp)
-                }
-                OutlinedButton(onClick = onPingAll, shape = CircleShape) {
-                    Text("Ping", color = Ice, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onToggleHost,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (hostRunning) "Stop Host" else "Start Host", color = Ice, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onGeneratePin,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Show QR / PIN", color = Ice, fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = onPingAll, shape = CircleShape) {
+                        Text("Ping", color = Ice, fontSize = 12.sp)
+                    }
                 }
             }
         }

@@ -334,7 +334,7 @@ export default function App() {
                   className="inline-flex items-center gap-2 rounded-full bg-ice px-5 py-2 text-sm font-semibold text-obsidian hover:bg-white"
                 >
                   <QrCode className="h-4 w-4" />
-                  Generate PIN / QR
+                  Show QR / PIN
                 </button>
                 <button
                   onClick={handlePingPeers}

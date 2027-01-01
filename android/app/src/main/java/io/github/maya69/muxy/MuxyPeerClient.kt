@@ -196,4 +196,37 @@ object MuxyPeerClient {
     fun syncAllPeers(db: MuxyDb) {
         db.listPeers().forEach { syncPeer(db, it) }
     }
+
+    data class ScannedQr(val pin: String, val addresses: List<String>, val deviceName: String)
+
+    fun parseQrPayload(raw: String): Result<ScannedQr> = runCatching {
+        val json = JSONObject(raw.trim())
+        if (json.optString("app") != "muxy") {
+            error("Not a Muxy pairing QR code.")
+        }
+        val pin = json.getString("pin").trim()
+        if (pin.length != 6 || !pin.all(Char::isDigit)) {
+            error("Invalid 6-digit PIN in QR code.")
+        }
+        val port = json.optInt("port", MuxyDefaults.DEFAULT_PORT)
+        val arr = json.optJSONArray("addresses") ?: JSONArray()
+        val addrs = (0 until arr.length())
+            .map { arr.getString(it).trim() }
+            .filter { it.isNotEmpty() }
+            .map { if (it.contains(':')) it else "$it:$port" }
+        if (addrs.isEmpty()) {
+            error("QR code contains no reachable IP addresses.")
+        }
+        ScannedQr(pin = pin, addresses = addrs, deviceName = json.optString("deviceName", "Muxy Device"))
+    }
+
+    fun pairFromQr(db: MuxyDb, qr: ScannedQr): Result<PeerDevice> {
+        var lastErr: Throwable? = null
+        for (addr in qr.addresses) {
+            val res = pairWithRemote(db, addr, qr.pin)
+            if (res.isSuccess) return res
+            lastErr = res.exceptionOrNull()
+        }
+        return Result.failure(lastErr ?: IllegalStateException("Could not reach ${qr.deviceName}."))
+    }
 }

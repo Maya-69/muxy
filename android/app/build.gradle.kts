@@ -55,6 +55,7 @@ dependencies {
     implementation(libs.androidx.documentfile)
     implementation(libs.nanohttpd)
     implementation(libs.zxing.core)
+    implementation(libs.zxing.android.embedded)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.ui)
@@ -62,4 +63,5 @@ dependencies {
     // External intent fallback supports mpv-android/VLC for complex anime ASS typesetting
 
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
 }
