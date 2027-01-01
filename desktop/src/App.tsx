@@ -1182,7 +1182,7 @@ export default function App() {
                     <Share2 className="h-4 w-4" />
                     Share Link
                   </button>
-                  {selected && selected.isLocal && (
+                  {selected && (
                     <button
                       onClick={() => setFixMatchEntry(selected)}
                       className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10"

@@ -589,6 +589,24 @@ async fn artwork_handler(
     resp
 }
 
+async fn tmdb_key_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    let key = crate::metadata::resolve_tmdb_api_key(&state.db);
+    Json(serde_json::json!({ "tmdbApiKey": key })).into_response()
+}
+
+async fn shared_metadata_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize(&state, &headers) {
+        return resp;
+    }
+    match state.db.list_shared_metadata() {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", &err.to_string(), None),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -605,6 +623,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/heartbeat", post(heartbeat_handler))
         .route("/api/v1/folders", get(folders_handler))
         .route("/api/v1/catalog", get(catalog_handler))
+        .route("/api/v1/config/tmdb-key", get(tmdb_key_config_handler))
+        .route("/api/v1/metadata/shared", get(shared_metadata_handler))
         .route("/api/v1/artwork/:item_id", get(artwork_handler))
         .route("/api/v1/stream/:item_id", get(stream_handler))
         .route("/api/v1/transfer/manifest/:item_id", get(transfer_manifest_handler))

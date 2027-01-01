@@ -223,10 +223,100 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
     fun deviceId(): String = getMeta("device_id") ?: "mx-android"
     fun deviceName(): String = getMeta("device_name") ?: "Android Device"
 
-    private fun getMeta(key: String): String? {
+    fun getMeta(key: String): String? {
         readableDatabase.rawQuery("SELECT value FROM meta WHERE key=?", arrayOf(key)).use { c ->
             return if (c.moveToFirst()) c.getString(0) else null
         }
+    }
+
+    fun setMeta(key: String, value: String) {
+        writableDatabase.execSQL(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            arrayOf<Any>(key, value)
+        )
+    }
+
+    fun upsertItemMetadata(
+        itemId: String,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        tmdbId: Long?,
+        anilistId: Long?,
+        rating: Double?,
+        overview: String?,
+        genres: List<String>,
+        posterUrl: String?,
+        backdropUrl: String?,
+        thumbUrl: String?,
+        matchSource: String?
+    ) {
+        writableDatabase.execSQL(
+            """
+            INSERT INTO media_metadata (
+                item_id, year, season, episode, tmdb_id, anilist_id, rating,
+                overview, genres_json, poster_url, backdrop_url, thumb_url, match_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(item_id) DO UPDATE SET
+                year=COALESCE(excluded.year, media_metadata.year),
+                season=COALESCE(excluded.season, media_metadata.season),
+                episode=COALESCE(excluded.episode, media_metadata.episode),
+                tmdb_id=COALESCE(excluded.tmdb_id, media_metadata.tmdb_id),
+                anilist_id=COALESCE(excluded.anilist_id, media_metadata.anilist_id),
+                rating=COALESCE(excluded.rating, media_metadata.rating),
+                overview=COALESCE(excluded.overview, media_metadata.overview),
+                genres_json=CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE media_metadata.genres_json END,
+                poster_url=COALESCE(excluded.poster_url, media_metadata.poster_url),
+                backdrop_url=COALESCE(excluded.backdrop_url, media_metadata.backdrop_url),
+                thumb_url=COALESCE(excluded.thumb_url, media_metadata.thumb_url),
+                match_source=COALESCE(excluded.match_source, media_metadata.match_source)
+            """.trimIndent(),
+            arrayOf<Any?>(
+                itemId, year, season, episode, tmdbId, anilistId, rating,
+                overview, JSONArray(genres).toString(), posterUrl, backdropUrl, thumbUrl, matchSource
+            )
+        )
+    }
+
+    fun applySharedMetadata(entries: JSONArray, peerAddresses: List<String>, authToken: String): Int {
+        var applied = 0
+        for (i in 0 until entries.length()) {
+            val o = entries.optJSONObject(i) ?: continue
+            val ckey = o.optString("canonicalKey", "").ifBlank { continue }
+            val ids = mutableListOf<String>()
+            readableDatabase.rawQuery(
+                "SELECT id FROM items WHERE canonical_key=? AND deleted=0",
+                arrayOf(ckey)
+            ).use { c ->
+                while (c.moveToNext()) ids.add(c.getString(0))
+            }
+            if (ids.isEmpty()) continue
+            val genresArr = o.optJSONArray("genres")
+            val genres = if (genresArr != null) (0 until genresArr.length()).map { genresArr.getString(it) } else emptyList()
+            fun optStr(k: String): String? = if (o.has(k) && !o.isNull(k)) o.optString(k).takeIf { it.isNotBlank() } else null
+            val poster = MuxyMetadataHelpers.resolveArtworkUrl(optStr("posterUrl"), peerAddresses, authToken)
+            val backdrop = MuxyMetadataHelpers.resolveArtworkUrl(optStr("backdropUrl"), peerAddresses, authToken)
+            val thumb = MuxyMetadataHelpers.resolveArtworkUrl(optStr("thumbnailUrl"), peerAddresses, authToken)
+            for (id in ids) {
+                upsertItemMetadata(
+                    itemId = id,
+                    year = if (o.has("year") && !o.isNull("year")) o.optInt("year") else null,
+                    season = if (o.has("season") && !o.isNull("season")) o.optInt("season") else null,
+                    episode = if (o.has("episode") && !o.isNull("episode")) o.optInt("episode") else null,
+                    tmdbId = if (o.has("tmdbId") && !o.isNull("tmdbId")) o.optLong("tmdbId") else null,
+                    anilistId = if (o.has("anilistId") && !o.isNull("anilistId")) o.optLong("anilistId") else null,
+                    rating = if (o.has("rating") && !o.isNull("rating")) o.optDouble("rating") else null,
+                    overview = optStr("overview"),
+                    genres = genres,
+                    posterUrl = poster,
+                    backdropUrl = backdrop,
+                    thumbUrl = thumb,
+                    matchSource = optStr("matchSource")
+                )
+                applied++
+            }
+        }
+        return applied
     }
 
     fun addFolder(label: String, uriPath: String, category: FolderCategory): SharedFolder {

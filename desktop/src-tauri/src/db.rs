@@ -583,16 +583,17 @@ impl Database {
             let first_peer_addr = peer_addrs.first().map(String::as_str);
 
             let resolve_art = |local_file: Option<String>, remote_url: Option<String>, kind: &str| -> Option<String> {
-                if is_local {
-                    local_file.map(|_| {
-                        format!(
-                            "http://127.0.0.1:{}/api/v1/artwork/{}?kind={}&token={}",
-                            local_id.port, item_id, kind, local_tok
-                        )
-                    })
-                } else {
-                    resolve_peer_artwork_url(remote_url, first_peer_addr, p_token.as_deref())
+                // Always prefer locally cached artwork file first (works for both local AND remote items enriched here!)
+                if local_file.is_some() {
+                    return Some(format!(
+                        "http://127.0.0.1:{}/api/v1/artwork/{}?kind={}&token={}",
+                        local_id.port, item_id, kind, local_tok
+                    ));
                 }
+                if !is_local {
+                    return resolve_peer_artwork_url(remote_url, first_peer_addr, p_token.as_deref());
+                }
+                None
             };
 
             let poster_url = resolve_art(poster_file, remote_poster_url, "poster");
@@ -1380,6 +1381,185 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM media_metadata WHERE item_id=?1", params![item_id])?;
         Ok(())
+    }
+
+    /// Returns all catalog items (local AND remote) with optional local folder root or remote peer info.
+    pub fn list_all_items_for_enrich(
+        &self,
+        local_device_id: &str,
+    ) -> rusqlite::Result<Vec<(MediaItem, Option<String>, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.canonical_key, i.folder_id, i.relative_path, i.title, i.category,
+                    i.size_bytes, i.mtime_ms, i.fast_hash, i.container, i.updated_at_ms,
+                    i.owner_device_id, f.path, p.addresses_json, p.auth_token, p.online, p.last_seen_ms
+             FROM items i
+             LEFT JOIN folders f ON f.id = i.folder_id AND i.owner_device_id = ?1
+             LEFT JOIN peers p ON p.id = i.owner_device_id
+             WHERE i.deleted = 0
+             ORDER BY i.title COLLATE NOCASE ASC",
+        )?;
+        let now = now_ms();
+        let rows = stmt.query_map(params![local_device_id], |r| {
+            let cat: String = r.get(5)?;
+            let owner_id: String = r.get(11)?;
+            let is_local = owner_id == local_device_id;
+            let folder_root: Option<String> = r.get(12)?;
+            let remote_stream_url = if !is_local {
+                let addrs_json: Option<String> = r.get(13)?;
+                let token: Option<String> = r.get(14)?;
+                let online: Option<i64> = r.get(15)?;
+                let last_seen: Option<i64> = r.get(16)?;
+                if online.unwrap_or(0) != 0 && is_peer_fresh(last_seen.unwrap_or(0), now) {
+                    let addrs: Vec<String> = addrs_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok())
+                        .unwrap_or_default();
+                    let item_id: String = r.get(0)?;
+                    resolve_peer_artwork_url(
+                        Some(format!("/api/v1/stream/{item_id}")),
+                        addrs.first().map(String::as_str),
+                        token.as_deref(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((
+                MediaItem {
+                    id: r.get(0)?,
+                    canonical_key: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    title: r.get(4)?,
+                    category: FolderCategory::from_str_lossy(&cat),
+                    size_bytes: r.get(6)?,
+                    mtime_ms: r.get(7)?,
+                    fast_hash: r.get(8)?,
+                    container: r.get(9)?,
+                    updated_at_ms: r.get(10)?,
+                    year: None,
+                    season: None,
+                    episode: None,
+                    tmdb_id: None,
+                    anilist_id: None,
+                    rating: None,
+                    overview: None,
+                    genres: Vec::new(),
+                    poster_url: None,
+                    backdrop_url: None,
+                    thumbnail_url: None,
+                    match_source: None,
+                    metadata_locked: false,
+                },
+                folder_root,
+                remote_stream_url,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// Exports enriched metadata keyed by canonical_key so paired devices reuse cached posters
+    /// instead of hitting TMDB/AniList again.
+    pub fn list_shared_metadata(&self) -> rusqlite::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.canonical_key, m.display_title, m.tmdb_id, m.anilist_id,
+                    m.year, m.season, m.episode, m.rating, m.overview, m.genres_json,
+                    m.poster_file, m.backdrop_file, m.thumb_file,
+                    m.poster_url, m.backdrop_url, m.thumb_url, m.match_source, m.locked
+             FROM media_metadata m
+             INNER JOIN items i ON i.id = m.item_id
+             WHERE i.deleted = 0
+               AND (m.poster_file IS NOT NULL OR m.thumb_file IS NOT NULL OR m.poster_url IS NOT NULL OR m.tmdb_id IS NOT NULL OR m.anilist_id IS NOT NULL)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let item_id: String = r.get(0)?;
+            let poster_file: Option<String> = r.get(11)?;
+            let backdrop_file: Option<String> = r.get(12)?;
+            let thumb_file: Option<String> = r.get(13)?;
+            let genres_json: String = r.get(10)?;
+            let genres: Vec<String> = serde_json::from_str(&genres_json).unwrap_or_default();
+            Ok(serde_json::json!({
+                "itemId": item_id,
+                "canonicalKey": r.get::<_, String>(1)?,
+                "title": r.get::<_, Option<String>>(2)?,
+                "tmdbId": r.get::<_, Option<i64>>(3)?,
+                "anilistId": r.get::<_, Option<i64>>(4)?,
+                "year": r.get::<_, Option<i32>>(5)?,
+                "season": r.get::<_, Option<i32>>(6)?,
+                "episode": r.get::<_, Option<i32>>(7)?,
+                "rating": r.get::<_, Option<f64>>(8)?,
+                "overview": r.get::<_, Option<String>>(9)?,
+                "genres": genres,
+                "posterUrl": poster_file.map(|_| format!("/api/v1/artwork/{item_id}?kind=poster")).or(r.get::<_, Option<String>>(14)?),
+                "backdropUrl": backdrop_file.map(|_| format!("/api/v1/artwork/{item_id}?kind=backdrop")).or(r.get::<_, Option<String>>(15)?),
+                "thumbnailUrl": thumb_file.map(|_| format!("/api/v1/artwork/{item_id}?kind=thumb")).or(r.get::<_, Option<String>>(16)?),
+                "matchSource": r.get::<_, String>(17)?,
+                "metadataLocked": r.get::<_, i64>(18)? != 0,
+            }))
+        })?;
+        rows.collect()
+    }
+
+    /// Applies shared metadata entries received from a paired peer by matching `canonical_key`.
+    /// Never overwrites manually locked items on this device.
+    pub fn apply_shared_metadata_from_peer(&self, entries: &[serde_json::Value]) -> rusqlite::Result<usize> {
+        let mut applied = 0usize;
+        for e in entries {
+            let Some(ckey) = e.get("canonicalKey").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let matching_ids: Vec<String> = {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare("SELECT id FROM items WHERE canonical_key=?1 AND deleted=0")?;
+                let rows = stmt.query_map(params![ckey], |r| r.get(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for item_id in matching_ids {
+                if let Ok(Some(ex)) = self.get_media_metadata(&item_id) {
+                    if ex.locked || ex.poster_file.is_some() || ex.thumb_file.is_some() {
+                        continue;
+                    }
+                }
+                let genres: Vec<String> = e
+                    .get("genres")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|g| g.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let meta = MediaMetadata {
+                    item_id,
+                    display_title: e.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                    tmdb_id: e.get("tmdbId").and_then(|v| v.as_i64()),
+                    anilist_id: e.get("anilistId").and_then(|v| v.as_i64()),
+                    year: e.get("year").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    season: e.get("season").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    episode: e.get("episode").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    rating: e.get("rating").and_then(|v| v.as_f64()),
+                    overview: e.get("overview").and_then(|v| v.as_str()).map(str::to_string),
+                    genres,
+                    poster_file: None,
+                    backdrop_file: None,
+                    thumb_file: None,
+                    poster_url: e.get("posterUrl").and_then(|v| v.as_str()).map(str::to_string),
+                    backdrop_url: e.get("backdropUrl").and_then(|v| v.as_str()).map(str::to_string),
+                    thumb_url: e.get("thumbnailUrl").and_then(|v| v.as_str()).map(str::to_string),
+                    match_source: e
+                        .get("matchSource")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("peer")
+                        .to_string(),
+                    locked: false,
+                    updated_at_ms: now_ms(),
+                };
+                if self.upsert_media_metadata(&meta).is_ok() {
+                    applied += 1;
+                }
+            }
+        }
+        Ok(applied)
     }
 
     pub fn list_local_items_for_enrich(&self, local_device_id: &str) -> rusqlite::Result<Vec<(MediaItem, String)>> {

@@ -139,6 +139,27 @@ object MuxyPeerClient {
                             db.setPeerCursor(peer.id, cursor)
                         }
                     }
+                    // Sync shared TMDB API key from paired peer if missing locally
+                    try {
+                        if (db.getMeta("tmdb_api_key").isNullOrBlank()) {
+                            val (kCode, kText) = request("$base/api/v1/config/tmdb-key", "GET", peer.authToken)
+                            if (kCode in 200..299) {
+                                val k = JSONObject(kText).optString("tmdbApiKey", "").trim()
+                                if (k.isNotEmpty() && k != "null" && k != "your_tmdb_api_key_here") {
+                                    db.setMeta("tmdb_api_key", k)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    // Reuse peer-cached posters/backdrops/metadata keyed by canonicalKey
+                    try {
+                        val (mCode, mText) = request("$base/api/v1/metadata/shared", "GET", peer.authToken)
+                        if (mCode in 200..299) {
+                            db.applySharedMetadata(JSONArray(mText), peer.addresses, peer.authToken)
+                        }
+                    } catch (_: Exception) {
+                    }
                     // Sync watch progress via LWW
                     try {
                         val progArr = JSONArray()

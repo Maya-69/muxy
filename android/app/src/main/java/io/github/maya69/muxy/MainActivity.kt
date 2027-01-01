@@ -434,6 +434,16 @@ private fun MuxyApp(db: MuxyDb) {
                             statusText = "Scan complete: $total video file(s)"
                             reload()
                         }
+                    },
+                    onFetchArtwork = {
+                        statusText = "Fetching posters & thumbnails..."
+                        scope.launch {
+                            val count = withContext(Dispatchers.IO) {
+                                MuxyMetadataEnricher.enrichCatalog(context, db)
+                            }
+                            statusText = "Updated artwork for $count item(s)"
+                            reload()
+                        }
                     }
                 )
 
@@ -1096,7 +1106,8 @@ private fun FoldersView(
     onCategorySelected: (FolderCategory) -> Unit,
     onAddFolder: () -> Unit,
     onRemoveFolder: (String) -> Unit,
-    onRescanAll: () -> Unit
+    onRescanAll: () -> Unit,
+    onFetchArtwork: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -1135,6 +1146,13 @@ private fun FoldersView(
             ) {
                 Text("Rescan", color = Ice)
             }
+        }
+        OutlinedButton(
+            onClick = onFetchArtwork,
+            shape = CircleShape,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Fetch Artwork & Thumbnails", color = Ice, fontSize = 12.sp)
         }
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {

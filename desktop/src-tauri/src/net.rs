@@ -200,6 +200,56 @@ pub async fn sync_single_peer(
                         }
                     }
                 }
+                // Sync shared TMDB API key (only if missing locally; bearer-authenticated over LAN/Tailscale)
+                if crate::metadata::resolve_tmdb_api_key(db).is_none() {
+                    if let Ok(key_resp) = client
+                        .get(format!("{base}/api/v1/config/tmdb-key"))
+                        .bearer_auth(auth_token)
+                        .send()
+                        .await
+                    {
+                        if key_resp.status().is_success() {
+                            if let Ok(v) = key_resp.json::<serde_json::Value>().await {
+                                if let Some(k) = v.get("tmdbApiKey").and_then(|x| x.as_str()) {
+                                    let trimmed = k.trim();
+                                    if !trimmed.is_empty() && trimmed != "your_tmdb_api_key_here" {
+                                        let _ = db.set_meta("tmdb_api_key", trimmed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Reuse peer-cached metadata/artwork keyed by canonical_key before calling external APIs
+                if let Ok(meta_resp) = client
+                    .get(format!("{base}/api/v1/metadata/shared"))
+                    .bearer_auth(auth_token)
+                    .send()
+                    .await
+                {
+                    if meta_resp.status().is_success() {
+                        if let Ok(list) = meta_resp.json::<Vec<serde_json::Value>>().await {
+                            let mut rewritten = Vec::with_capacity(list.len());
+                            for mut item in list {
+                                if let Some(obj) = item.as_object_mut() {
+                                    for field in ["posterUrl", "backdropUrl", "thumbnailUrl"] {
+                                        if let Some(raw) = obj.get(field).and_then(|v| v.as_str()).map(str::to_string) {
+                                            if let Some(abs) = crate::db::resolve_peer_artwork_url(
+                                                Some(raw),
+                                                Some(addr.as_str()),
+                                                Some(auth_token),
+                                            ) {
+                                                obj.insert(field.into(), serde_json::Value::String(abs));
+                                            }
+                                        }
+                                    }
+                                }
+                                rewritten.push(item);
+                            }
+                            let _ = db.apply_shared_metadata_from_peer(&rewritten);
+                        }
+                    }
+                }
                 // Sync watch progress via Last-Write-Wins
                 if let Ok(local_progress) = db.all_progress() {
                     if let Ok(prog_resp) = client

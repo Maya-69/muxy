@@ -382,8 +382,51 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     None
 }
 
-/// Extracts a single JPEG frame for Personal videos or unmatched files via `ffmpeg`.
-pub fn generate_video_thumbnail(video_path: &Path, cache_root: &Path, item_id: &str) -> Option<String> {
+/// Finds `ffprobe` next to `ffmpeg` or on `PATH`.
+pub fn find_ffprobe() -> Option<PathBuf> {
+    if let Some(ffmpeg) = find_ffmpeg() {
+        let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        if let Some(parent) = ffmpeg.parent() {
+            let sibling = parent.join(probe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let mut cmd = Command::new(probe_name);
+    cmd.arg("-version");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some(PathBuf::from(probe_name));
+    }
+    None
+}
+
+fn probe_representative_seek_sec(source: &str) -> Option<u64> {
+    let ffprobe = find_ffprobe()?;
+    let mut cmd = Command::new(ffprobe);
+    cmd.args([
+        "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", source,
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let secs = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok()?;
+    if secs.is_finite() && secs > 10.0 {
+        Some((secs * 0.12).clamp(3.0, 120.0) as u64)
+    } else {
+        None
+    }
+}
+
+/// Extracts a sharp, non-black representative JPEG frame via `ffmpeg` (`thumbnail=n=30` filter).
+/// Works for both local file paths AND remote HTTP 206 Range stream URLs without full download.
+pub fn generate_video_thumbnail_from_source(source: &str, cache_root: &Path, item_id: &str) -> Option<String> {
     let ffmpeg = find_ffmpeg()?;
     let _ = std::fs::create_dir_all(cache_root);
     let fname = format!("{item_id}_thumb.jpg");
@@ -392,11 +435,18 @@ pub fn generate_video_thumbnail(video_path: &Path, cache_root: &Path, item_id: &
         return Some(fname);
     }
 
-    for seek_sec in ["3", "0"] {
+    let mut seeks = Vec::new();
+    if let Some(s) = probe_representative_seek_sec(source) {
+        seeks.push(s.to_string());
+    }
+    seeks.push("15".to_string());
+    seeks.push("3".to_string());
+    seeks.push("0".to_string());
+
+    for seek_sec in seeks {
         let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-ss", seek_sec, "-i"]);
-        cmd.arg(video_path);
-        cmd.args(["-frames:v", "1", "-vf", "scale=640:-1", "-q:v", "3"]);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &seek_sec, "-i", source]);
+        cmd.args(["-frames:v", "1", "-vf", "thumbnail=n=24,scale=640:-1", "-q:v", "3"]);
         cmd.arg(&dest);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
@@ -408,6 +458,12 @@ pub fn generate_video_thumbnail(video_path: &Path, cache_root: &Path, item_id: &
         }
     }
     None
+}
+
+/// Extracts a single JPEG frame for Personal videos or unmatched files via `ffmpeg`.
+#[allow(dead_code)]
+pub fn generate_video_thumbnail(video_path: &Path, cache_root: &Path, item_id: &str) -> Option<String> {
+    generate_video_thumbnail_from_source(&video_path.to_string_lossy(), cache_root, item_id)
 }
 
 pub async fn search_anilist(query: &str) -> Result<Vec<MetadataCandidate>, String> {
@@ -540,10 +596,10 @@ pub async fn apply_candidate(
     Ok(meta)
 }
 
-/// Enriches all local items lacking locked metadata:
-/// - Anime -> AniList GraphQL (no API key needed)
-/// - Movies / Series -> TMDB REST v3 (uses local key if configured)
-/// - Personal / unmatched -> `ffmpeg` JPEG frame thumbnail
+/// Enriches ALL catalog items (local AND remote) lacking locked metadata:
+/// 1. Anime -> AniList GraphQL (no key needed); fallback to TMDB if key exists
+/// 2. Movies / Series -> TMDB REST v3 (shared key); fallback to AniList if key missing or 0 hits
+/// 3. Personal / unmatched -> `ffmpeg` representative non-black frame (works over local path OR HTTP Range!)
 pub async fn enrich_local_library(
     db: &Database,
     app_data_dir: &Path,
@@ -555,7 +611,7 @@ pub async fn enrich_local_library(
     let ffmpeg_available = find_ffmpeg().is_some();
     let cache_root = artwork_dir(app_data_dir);
     let items = db
-        .list_local_items_for_enrich(&identity.device_id)
+        .list_all_items_for_enrich(&identity.device_id)
         .unwrap_or_default();
 
     let mut report = EnrichReport {
@@ -567,16 +623,16 @@ pub async fn enrich_local_library(
         errors: Vec::new(),
     };
 
-    for (item, folder_root) in items {
+    for (item, folder_root, remote_stream_url) in items {
         let existing = db.get_media_metadata(&item.id).ok().flatten();
         if let Some(ref ex) = existing {
             if ex.locked {
                 report.skipped += 1;
                 continue;
             }
-            let has_rich_match = ex.tmdb_id.is_some() || ex.anilist_id.is_some();
-            let has_thumb = ex.thumb_file.is_some();
-            if !force && (has_rich_match || (item.category == FolderCategory::Personal && has_thumb)) {
+            let has_local_art = ex.poster_file.is_some() || ex.thumb_file.is_some();
+            let has_remote_art = ex.poster_url.is_some() || ex.thumb_url.is_some();
+            if !force && (has_local_art || has_remote_art) {
                 report.skipped += 1;
                 continue;
             }
@@ -587,55 +643,51 @@ pub async fn enrich_local_library(
             .and_then(|s| s.to_str())
             .unwrap_or(&item.title);
         let parsed = parse_media_filename(file_name, item.category);
-        let full_path = safe_resolve_path(&folder_root, &item.relative_path);
+        let local_path = folder_root
+            .as_deref()
+            .and_then(|root| safe_resolve_path(root, &item.relative_path));
 
         let mut matched = false;
         match item.category {
-            FolderCategory::Anime => match search_anilist(&parsed.title).await {
-                Ok(cands) => {
-                    if let Some(best) = cands.first() {
-                        if apply_candidate(
-                            db,
-                            app_data_dir,
-                            &item.id,
-                            best,
-                            parsed.season,
-                            parsed.episode,
-                            false,
-                        )
-                        .await
-                        .is_ok()
-                        {
-                            report.enriched += 1;
-                            matched = true;
+            FolderCategory::Anime => {
+                match search_anilist(&parsed.title).await {
+                    Ok(cands) => {
+                        if let Some(best) = cands.first() {
+                            if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
+                                .await
+                                .is_ok()
+                            {
+                                report.enriched += 1;
+                                matched = true;
+                            }
+                        }
+                    }
+                    Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
+                }
+                if !matched {
+                    if let Some(ref key) = tmdb_key {
+                        if let Ok(cands) = search_tmdb(key, &parsed.title, true, parsed.year).await {
+                            if let Some(best) = cands.first() {
+                                if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
+                                    .await
+                                    .is_ok()
+                                {
+                                    report.enriched += 1;
+                                    matched = true;
+                                }
+                            }
                         }
                     }
                 }
-                Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
-            },
+            }
             FolderCategory::Movies | FolderCategory::Series => {
                 if let Some(ref key) = tmdb_key {
-                    match search_tmdb(
-                        key,
-                        &parsed.title,
-                        item.category == FolderCategory::Series,
-                        parsed.year,
-                    )
-                    .await
-                    {
+                    match search_tmdb(key, &parsed.title, item.category == FolderCategory::Series, parsed.year).await {
                         Ok(cands) => {
                             if let Some(best) = cands.first() {
-                                if apply_candidate(
-                                    db,
-                                    app_data_dir,
-                                    &item.id,
-                                    best,
-                                    parsed.season,
-                                    parsed.episode,
-                                    false,
-                                )
-                                .await
-                                .is_ok()
+                                if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
+                                    .await
+                                    .is_ok()
                                 {
                                     report.enriched += 1;
                                     matched = true;
@@ -645,26 +697,42 @@ pub async fn enrich_local_library(
                         Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
                     }
                 }
+                // Fallback to AniList (zero-key!) for anime placed in a Series/Movies folder
+                if !matched {
+                    if let Ok(cands) = search_anilist(&parsed.title).await {
+                        if let Some(best) = cands.first() {
+                            if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
+                                .await
+                                .is_ok()
+                            {
+                                report.enriched += 1;
+                                matched = true;
+                            }
+                        }
+                    }
+                }
             }
             FolderCategory::Personal => {}
         }
 
-        // Fallback: generate local ffmpeg frame thumbnail for Personal videos or unmatched files
+        // Fallback: extract representative non-black frame via ffmpeg (local path OR remote HTTP Range URL!)
         if !matched {
             let mut thumb_file = existing.as_ref().and_then(|e| e.thumb_file.clone());
             if thumb_file.is_none() || force {
-                if let Some(fp) = full_path {
-                    if fp.is_file() {
-                        let cache_clone = cache_root.clone();
-                        let id_clone = item.id.clone();
-                        if let Ok(Some(fname)) = tokio::task::spawn_blocking(move || {
-                            generate_video_thumbnail(&fp, &cache_clone, &id_clone)
-                        })
-                        .await
-                        {
-                            thumb_file = Some(fname);
-                            report.thumbnails += 1;
-                        }
+                let source_opt = local_path
+                    .filter(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .or(remote_stream_url);
+                if let Some(src) = source_opt {
+                    let cache_clone = cache_root.clone();
+                    let id_clone = item.id.clone();
+                    if let Ok(Some(fname)) = tokio::task::spawn_blocking(move || {
+                        generate_video_thumbnail_from_source(&src, &cache_clone, &id_clone)
+                    })
+                    .await
+                    {
+                        thumb_file = Some(fname);
+                        report.thumbnails += 1;
                     }
                 }
             }

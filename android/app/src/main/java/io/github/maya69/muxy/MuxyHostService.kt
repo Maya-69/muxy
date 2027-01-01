@@ -338,6 +338,42 @@ private class EmbeddedMuxyServer(
                 })
             }
 
+            path == "/api/v1/config/tmdb-key" && session.method == Method.GET -> {
+                if (authorized(session) == null) return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                val k = db.getMeta("tmdb_api_key")?.takeIf { it.isNotBlank() && it != "your_tmdb_api_key_here" }
+                json(Response.Status.OK, JSONObject().apply {
+                    put("tmdbApiKey", k ?: JSONObject.NULL)
+                })
+            }
+
+            path == "/api/v1/metadata/shared" && session.method == Method.GET -> {
+                if (authorized(session) == null) return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
+                val outArr = JSONArray()
+                db.mergedCatalog().forEach { entry ->
+                    val it = entry.item
+                    if (!it.posterUrl.isNullOrBlank() || it.tmdbId != null || it.anilistId != null) {
+                        outArr.put(JSONObject().apply {
+                            put("itemId", it.id)
+                            put("canonicalKey", it.canonicalKey)
+                            put("title", it.title)
+                            it.year?.let { y -> put("year", y) }
+                            it.season?.let { s -> put("season", s) }
+                            it.episode?.let { e -> put("episode", e) }
+                            it.tmdbId?.let { id -> put("tmdbId", id) }
+                            it.anilistId?.let { id -> put("anilistId", id) }
+                            it.rating?.let { r -> put("rating", r) }
+                            it.overview?.let { ov -> put("overview", ov) }
+                            if (it.genres.isNotEmpty()) put("genres", JSONArray(it.genres))
+                            it.posterUrl?.let { u -> put("posterUrl", u) }
+                            it.backdropUrl?.let { u -> put("backdropUrl", u) }
+                            it.thumbnailUrl?.let { u -> put("thumbnailUrl", u) }
+                            it.matchSource?.let { ms -> put("matchSource", ms) }
+                        })
+                    }
+                }
+                json(Response.Status.OK, outArr)
+            }
+
             path.startsWith("/api/v1/transfer/manifest/") && session.method == Method.GET -> {
                 if (authorized(session) == null) return err(Response.Status.UNAUTHORIZED, "AUTH_EXPIRED", "Unauthorized")
                 val itemId = path.removePrefix("/api/v1/transfer/manifest/").trim()

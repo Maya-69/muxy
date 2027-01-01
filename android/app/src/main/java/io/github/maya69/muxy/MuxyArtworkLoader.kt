@@ -68,6 +68,15 @@ object MuxyArtworkLoader {
         val key = MuxyMetadataHelpers.cacheKey(url)
         memoryCache.get(key)?.let { return@withContext it }
 
+        if (url.startsWith("file://")) {
+            val localPath = url.removePrefix("file://")
+            BitmapFactory.decodeFile(localPath)?.let { bmp ->
+                memoryCache.put(key, bmp)
+                return@withContext bmp
+            }
+            return@withContext null
+        }
+
         val dir = File(context.cacheDir, "artwork").apply { mkdirs() }
         val file = File(dir, "$key.img")
         if (file.isFile && file.length() > 128L) {
