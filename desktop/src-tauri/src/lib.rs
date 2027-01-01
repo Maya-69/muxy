@@ -362,6 +362,7 @@ pub fn run() {
                 .unwrap_or(DEFAULT_PORT);
 
             let db_path = db_file_path(app);
+            eprintln!("[muxy] opening DB at {}", db_path.display());
             let db = Arc::new(Database::open(&db_path).expect("failed to initialize muxy SQLite database"));
 
             app.manage(ManagedCore {
@@ -369,8 +370,21 @@ pub fn run() {
                 port,
             });
 
+            eprintln!("[muxy] spawning peer server on 0.0.0.0:{port}");
             tauri::async_runtime::spawn(start_peer_server(db.clone(), port));
             tauri::async_runtime::spawn(start_heartbeat_loop(db, port));
+
+            let windows = app.webview_windows();
+            eprintln!("[muxy] webview_windows count = {}", windows.len());
+            if let Some(win) = windows.get("main") {
+                eprintln!("[muxy] main window found; visible={:?} title={:?}", win.is_visible(), win.title());
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.center();
+                let _ = win.set_focus();
+            } else {
+                eprintln!("[muxy] ERROR: main window not found in app.webview_windows()");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
