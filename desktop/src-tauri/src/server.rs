@@ -343,11 +343,12 @@ async fn stream_handler(
         }
     }
 
-    // Cap single buffered chunk on tests/small requests while keeping high throughput via Take stream
+    // 512 KiB zero-copy stream chunks for fast LAN / Tailscale playback & transfers
     let limited = file.take(length);
     let body = Body::from_stream(StreamAdapter {
         file: limited,
-        buf_size: 256 * 1024,
+        buf_size: 512 * 1024,
+        spare: Vec::new(),
     });
 
     let mut resp = Response::new(body);
@@ -366,10 +367,12 @@ async fn stream_handler(
     resp
 }
 
-/// Lightweight zero-extra-crate async reader -> axum Stream adapter using 256 KiB buffers.
+/// Zero-copy async reader -> axum Stream adapter using reusable 512 KiB buffers.
+/// Transfers buffer ownership directly into `Bytes` without calling `copy_from_slice`.
 struct StreamAdapter<R> {
     file: R,
     buf_size: usize,
+    spare: Vec<u8>,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin + Send + 'static> futures_stream_compat::Stream
@@ -381,19 +384,28 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static> futures_stream_compat::St
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let mut buf = vec![0u8; self.buf_size];
+        let mut buf = if self.spare.is_empty() {
+            vec![0u8; self.buf_size]
+        } else {
+            std::mem::take(&mut self.spare)
+        };
         let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
         match std::pin::Pin::new(&mut self.file).poll_read(cx, &mut read_buf) {
             std::task::Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
+                let n = read_buf.filled().len();
+                if n == 0 {
                     std::task::Poll::Ready(None)
                 } else {
-                    std::task::Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(filled))))
+                    buf.truncate(n);
+                    std::task::Poll::Ready(Some(Ok(axum::body::Bytes::from(buf))))
                 }
             }
             std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                // Keep buffer for the next poll instead of dropping & reallocating 512 KiB
+                self.spare = buf;
+                std::task::Poll::Pending
+            }
         }
     }
 }

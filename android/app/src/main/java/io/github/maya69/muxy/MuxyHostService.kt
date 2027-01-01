@@ -18,6 +18,10 @@ import org.json.JSONObject
 import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.io.PrintWriter
+import java.io.BufferedWriter
+import java.io.OutputStreamWriter
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
@@ -158,6 +162,68 @@ private class PfdLimitedInputStream(
     }
 }
 
+/**
+ * High-throughput NanoHTTPD Response that blasts 512 KiB chunks directly from the
+ * underlying FileDescriptor/stream instead of NanoHTTPD's hardcoded 16 KiB loop.
+ * Dramatically speeds up LAN/Tailscale video playback and seeking (32x fewer syscalls).
+ */
+private class FastStreamResponse(
+    status: NanoHTTPD.Response.IStatus,
+    mimeType: String,
+    private val stream: InputStream,
+    private val length: Long,
+    private val extraHeaders: Map<String, String> = emptyMap()
+) : NanoHTTPD.Response(status, mimeType, stream, length) {
+    init {
+        setGzipEncoding(false)
+        setKeepAlive(true)
+        extraHeaders.forEach { (k, v) -> addHeader(k, v) }
+    }
+
+    override fun send(outputStream: OutputStream) {
+        val pw = PrintWriter(BufferedWriter(OutputStreamWriter(outputStream, Charsets.ISO_8859_1)), false)
+        try {
+            pw.append("HTTP/1.1 ").append(status.description).append(" \r\n")
+            if (mimeType != null) {
+                printHeader(pw, "Content-Type", mimeType)
+            }
+            printHeader(pw, "Content-Length", length.toString())
+            printHeader(pw, "Accept-Ranges", "bytes")
+            extraHeaders.forEach { (k, v) -> printHeader(pw, k, v) }
+            printHeader(pw, "Connection", "keep-alive")
+            pw.append("\r\n")
+            pw.flush()
+
+            val buf = ByteArray(512 * 1024)
+            var remaining = length
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = stream.read(buf, 0, toRead)
+                if (n <= 0) break
+                outputStream.write(buf, 0, n)
+                remaining -= n.toLong()
+            }
+            outputStream.flush()
+        } catch (_: Exception) {
+            // Client disconnected or seeked away
+        } finally {
+            try {
+                stream.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+private data class CachedSafFile(
+    val uri: Uri,
+    val length: Long,
+    val name: String,
+    val folderPath: String,
+    val relativePath: String,
+    val cachedAtMs: Long
+)
+
 private class EmbeddedMuxyServer(
     private val context: Context,
     private val db: MuxyDb,
@@ -165,6 +231,8 @@ private class EmbeddedMuxyServer(
 ) : NanoHTTPD(port) {
 
     private val rng = SecureRandom()
+    private val safCache = ConcurrentHashMap<String, CachedSafFile>()
+    private val safCacheTtlMs = 60_000L
 
     private fun json(status: Response.IStatus, obj: Any): Response =
         newFixedLengthResponse(status, "application/json", obj.toString())
@@ -194,14 +262,37 @@ private class EmbeddedMuxyServer(
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun resolveSafFile(folderUriStr: String, relativePath: String): DocumentFile? {
+    private fun resolveSafFileCached(
+        itemId: String,
+        folderUriStr: String,
+        relativePath: String
+    ): CachedSafFile? {
+        val now = System.currentTimeMillis()
+        val hit = safCache[itemId]
+        if (hit != null &&
+            hit.folderPath == folderUriStr &&
+            hit.relativePath == relativePath &&
+            (now - hit.cachedAtMs) < safCacheTtlMs
+        ) {
+            return hit
+        }
         var current = DocumentFile.fromTreeUri(context, Uri.parse(folderUriStr)) ?: return null
         val parts = relativePath.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." }
         for (part in parts) {
             if (part == "..") return null
             current = current.findFile(part) ?: return null
         }
-        return if (current.isFile) current else null
+        if (!current.isFile) return null
+        val resolved = CachedSafFile(
+            uri = current.uri,
+            length = current.length(),
+            name = current.name ?: relativePath.substringAfterLast('/'),
+            folderPath = folderUriStr,
+            relativePath = relativePath,
+            cachedAtMs = now
+        )
+        safCache[itemId] = resolved
+        return resolved
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -379,13 +470,13 @@ private class EmbeddedMuxyServer(
                 val itemId = path.removePrefix("/api/v1/transfer/manifest/").trim()
                 val (item, folder) = db.findLocalItemWithFolder(itemId)
                     ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found")
-                val doc = resolveSafFile(folder.path, item.relativePath)
+                val doc = resolveSafFileCached(itemId, folder.path, item.relativePath)
                     ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "File missing on Android storage")
-                val totalLen = doc.length()
+                val totalLen = doc.length
                 val requestedChunk = session.parameters["chunkSize"]?.firstOrNull()?.toIntOrNull()
                 val chunkSize = MuxyTransferHelpers.clampChunkSize(requestedChunk)
                 val chunks = MuxyTransferHelpers.planChunks(totalLen, chunkSize)
-                val fileName = doc.name ?: item.relativePath.substringAfterLast('/')
+                val fileName = doc.name
                 json(
                     Response.Status.OK,
                     MuxyTransferHelpers.manifestToJson(
@@ -415,18 +506,26 @@ private class EmbeddedMuxyServer(
                 val itemId = path.removePrefix("/api/v1/stream/").trim()
                 val (item, folder) = db.findLocalItemWithFolder(itemId)
                     ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found")
-                val doc = resolveSafFile(folder.path, item.relativePath)
+                var doc = resolveSafFileCached(itemId, folder.path, item.relativePath)
                     ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "File missing on Android storage")
-                val totalLen = doc.length()
                 val mime = MuxyStreamHelpers.contentTypeForExt(item.container)
                 val rangeHeader = session.headers["range"]
 
                 // Use ParcelFileDescriptor + FileChannel.position() for instant O(1) kernel seek on SAF!
-                val pfd = try {
+                var pfd = try {
                     context.contentResolver.openFileDescriptor(doc.uri, "r")
                 } catch (_: Exception) {
-                    null
+                    // Cache entry may be stale if file moved/replaced — re-resolve once
+                    safCache.remove(itemId)
+                    doc = resolveSafFileCached(itemId, folder.path, item.relativePath)
+                        ?: return err(Response.Status.NOT_FOUND, "ITEM_NOT_FOUND", "File missing on Android storage")
+                    try {
+                        context.contentResolver.openFileDescriptor(doc.uri, "r")
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
+                val totalLen = doc.length
 
                 if (rangeHeader != null) {
                     val range = MuxyStreamHelpers.parseByteRange(rangeHeader, totalLen)
@@ -449,15 +548,13 @@ private class EmbeddedMuxyServer(
                         }
                         PfdLimitedInputStream(null, stream, range.length)
                     }
-                    val resp = newFixedLengthResponse(
+                    FastStreamResponse(
                         Response.Status.PARTIAL_CONTENT,
                         mime,
                         input,
-                        range.length
+                        range.length,
+                        mapOf("Content-Range" to "bytes ${range.start}-${range.end}/$totalLen")
                     )
-                    resp.addHeader("Accept-Ranges", "bytes")
-                    resp.addHeader("Content-Range", "bytes ${range.start}-${range.end}/$totalLen")
-                    resp
                 } else {
                     val input: InputStream = if (pfd != null) {
                         PfdLimitedInputStream(pfd, FileInputStream(pfd.fileDescriptor), totalLen)
@@ -465,9 +562,7 @@ private class EmbeddedMuxyServer(
                         context.contentResolver.openInputStream(doc.uri)
                             ?: return err(Response.Status.NOT_FOUND, "PERMISSION_DENIED", "Cannot open file stream")
                     }
-                    val resp = newFixedLengthResponse(Response.Status.OK, mime, input, totalLen)
-                    resp.addHeader("Accept-Ranges", "bytes")
-                    resp
+                    FastStreamResponse(Response.Status.OK, mime, input, totalLen)
                 }
             }
 

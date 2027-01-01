@@ -4,9 +4,14 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -30,6 +35,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -126,11 +132,15 @@ fun MuxyPlayerOverlay(
     var showSubDialog by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
+    var surfaceAttached by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(true) }
+    var fileLoaded by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     val mpv = remember(streamUri) {
         try {
-            MPVLib.create(context)?.apply {
+            MPVLib.create(context.applicationContext)?.apply {
                 setOptionString("vo", "gpu")
                 setOptionString("gpu-context", "android")
                 setOptionString("opengl-es", "yes")
@@ -139,19 +149,32 @@ fun MuxyPlayerOverlay(
                 setOptionString("ao", "audiotrack,opensles")
                 setOptionString("force-window", "yes")
                 setOptionString("keep-open", "no")
+                setOptionString("ytdl", "no")
                 setOptionString("sub-auto", "fuzzy")
                 setOptionString("sub-font-size", "42")
+                // Fast-start & resilient HTTP streaming over Tailscale / LAN
                 setOptionString("cache", "yes")
-                setOptionString("demuxer-max-bytes", "64MiB")
-                setOptionString("demuxer-max-back-bytes", "24MiB")
+                setOptionString("cache-secs", "20")
+                setOptionString("cache-pause", "yes")
+                setOptionString("cache-pause-wait", "1")
+                setOptionString("stream-buffer-size", "1MiB")
+                setOptionString("demuxer-readahead-secs", "15")
+                setOptionString("demuxer-max-bytes", "48MiB")
+                setOptionString("demuxer-max-back-bytes", "16MiB")
+                setOptionString("hr-seek-framedrop", "yes")
+                setOptionString("network-timeout", "15")
+                setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
                 init()
+                requestLogMessages("error")
                 observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
                 observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
                 observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
                 observeProperty("speed", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             }
         } catch (e: Throwable) {
             playerError = "libmpv init failed: ${e.message}"
+            buffering = false
             null
         }
     }
@@ -186,30 +209,42 @@ fun MuxyPlayerOverlay(
         val m = mpv ?: return
         if (loaded) return
         loaded = true
+        buffering = true
+        playerError = null
         val resumeMs = entry.progress?.positionMs ?: 0L
         if (resumeMs > 5000L && entry.progress?.watched != true) {
-            m.setOptionString("start", "%.1f".format(resumeMs / 1000.0))
+            m.setPropertyString("start", "%.1f".format(java.util.Locale.US, resumeMs / 1000.0))
+        } else {
+            m.setPropertyString("start", "none")
         }
         val target = if (streamUri.scheme == "content") {
             try {
                 val pfd = context.contentResolver.openFileDescriptor(streamUri, "r")
                 if (pfd != null) "fd://${pfd.detachFd()}" else streamUri.toString()
-            } catch (_: Exception) {
-                streamUri.toString()
+            } catch (e: Exception) {
+                playerError = "Cannot open local file: ${e.message}"
+                buffering = false
+                return
             }
         } else {
             streamUri.toString()
         }
-        m.command(arrayOf("loadfile", target))
+        m.command(arrayOf("loadfile", target, "replace"))
     }
 
-    // Keep screen awake & switch to landscape while playing
+    // Keep screen awake, switch to landscape & hide system bars while playing
     DisposableEffect(Unit) {
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val window = activity?.window
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        insetsController?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        insetsController?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = prevOrientation
         }
     }
@@ -217,24 +252,88 @@ fun MuxyPlayerOverlay(
     DisposableEffect(mpv) {
         val m = mpv
         val observer = object : MPVLib.EventObserver {
+            override fun event(eventId: Int) {
+                mainHandler.post {
+                    when (eventId) {
+                        MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                            buffering = true
+                            fileLoaded = false
+                        }
+                        MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                            fileLoaded = true
+                            refreshTracks()
+                        }
+                        MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG,
+                        MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                            buffering = false
+                            fileLoaded = true
+                            playerError = null
+                        }
+                    }
+                }
+            }
+
+            override fun eventEndFile(reason: Int, error: Int) {
+                mainHandler.post {
+                    buffering = false
+                    // MPV_END_FILE_REASON_ERROR == 4
+                    if (reason == 4 && error != 0) {
+                        playerError = "Playback failed (mpv error $error). Tap External to try VLC/mpv."
+                    }
+                }
+            }
+
             override fun eventProperty(property: String, value: Boolean) {
-                if (property == "pause") paused = value
+                mainHandler.post {
+                    when (property) {
+                        "pause" -> paused = value
+                        "paused-for-cache" -> buffering = value || (!fileLoaded && playerError == null)
+                    }
+                }
             }
 
             override fun eventProperty(property: String, value: Double) {
-                when (property) {
-                    "time-pos" -> if (seekingSec == null && value >= 0.0) posSec = value
-                    "duration" -> if (value > 0.0) durSec = value
-                    "speed" -> speed = value
+                mainHandler.post {
+                    when (property) {
+                        "time-pos" -> if (seekingSec == null && value >= 0.0) {
+                            posSec = value
+                            if (buffering && value > 0.0) buffering = false
+                        }
+                        "duration" -> if (value > 0.0) durSec = value
+                        "speed" -> speed = value
+                    }
+                }
+            }
+        }
+        val logObserver = object : MPVLib.LogObserver {
+            override fun logMessage(prefix: String, level: Int, text: String) {
+                if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
+                    val clean = text.trim()
+                    if (clean.isNotEmpty()) {
+                        android.util.Log.e("MuxyMpv", "[$prefix] $clean")
+                        if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_FATAL) {
+                            mainHandler.post {
+                                playerError = "Player error: $clean"
+                                buffering = false
+                            }
+                        }
+                    }
                 }
             }
         }
         m?.addObserver(observer)
+        m?.addLogObserver(logObserver)
         onDispose {
             persistProgress()
+            m?.removeLogObserver(logObserver)
             m?.removeObserver(observer)
             try {
-                m?.detachSurface()
+                m?.setPropertyString("vo", "null")
+                if (surfaceAttached) {
+                    m?.detachSurface()
+                    surfaceAttached = false
+                }
+                m?.command(arrayOf("stop"))
                 m?.destroy()
             } catch (_: Exception) {
             }
@@ -275,16 +374,23 @@ fun MuxyPlayerOverlay(
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 mpv.attachSurface(holder.surface)
+                                surfaceAttached = true
                                 mpv.setPropertyString("force-window", "yes")
+                                mpv.setPropertyString("vo", "gpu")
                                 loadTarget()
                             }
 
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                mpv.setPropertyString("android-surface-size", "${width}x${height}")
+                                if (width > 0 && height > 0) {
+                                    mpv.setPropertyString("android-surface-size", "${width}x${height}")
+                                }
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                // Detach VO before releasing surface so libmpv never hits "Missing surface pointer"
+                                mpv.setPropertyString("vo", "null")
                                 mpv.detachSurface()
+                                surfaceAttached = false
                             }
                         })
                     }
@@ -293,15 +399,54 @@ fun MuxyPlayerOverlay(
             )
         }
 
+        if (buffering && playerError == null) {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = Color(0xFFE6EDF3),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = if (fileLoaded) "Buffering…" else "Connecting to ${entry.deviceName}…",
+                    color = Color(0xFFE6EDF3),
+                    fontSize = 12.sp
+                )
+            }
+        }
+
         if (playerError != null) {
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xCC11161C))
-                    .padding(16.dp)
+                    .background(Color(0xDD11161C))
+                    .border(1.dp, Color(0x55FCA5A5), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(playerError!!, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PlayerPill("Retry") {
+                        loaded = false
+                        loadTarget()
+                    }
+                    PlayerPill("External Player") {
+                        persistProgress()
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(streamUri, MuxyStreamHelpers.contentTypeForExt(entry.item.container))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        try {
+                            context.startActivity(Intent.createChooser(intent, "Open in mpv / VLC"))
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
             }
         }
 

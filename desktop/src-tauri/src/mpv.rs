@@ -184,6 +184,66 @@ fn ipc_send_raw(ipc_path: &str, cmd_json: &Value, req_id: u64) -> Result<Value, 
     Err("No matching IPC response from mpv".into())
 }
 
+/// Sends a batch of JSON IPC commands over a single pipe/socket connection and collects responses by request_id.
+fn ipc_send_batch(ipc_path: &str, commands: &[(u64, Value)]) -> Result<std::collections::HashMap<u64, Value>, String> {
+    use std::collections::HashMap;
+    if commands.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut batch = String::new();
+    for (req_id, cmd_json) in commands {
+        let mut payload = cmd_json.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("request_id".into(), json!(*req_id));
+        }
+        batch.push_str(&payload.to_string());
+        batch.push('\n');
+    }
+
+    #[cfg(windows)]
+    let (mut writer, reader) = {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ipc_path)
+            .map_err(|e| format!("mpv IPC pipe unavailable: {e}"))?;
+        let r = f.try_clone().map_err(|e| e.to_string())?;
+        (f, BufReader::new(r))
+    };
+
+    #[cfg(unix)]
+    let (mut writer, reader) = {
+        let s = std::os::unix::net::UnixStream::connect(ipc_path)
+            .map_err(|e| format!("mpv IPC socket unavailable: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+        let r = s.try_clone().map_err(|e| e.to_string())?;
+        (s, BufReader::new(r))
+    };
+
+    writer
+        .write_all(batch.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("mpv IPC batch write failed: {e}"))?;
+
+    let mut out = HashMap::with_capacity(commands.len());
+    let expected = commands.len();
+    for line_res in reader.lines().take(expected + 64) {
+        let Ok(raw) = line_res else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(id) = val.get("request_id").and_then(|v| v.as_u64()) {
+                out.insert(id, val);
+                if out.len() >= expected {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_track_list(val: &Value) -> (Vec<MpvTrack>, Vec<MpvTrack>) {
     let mut audio = Vec::new();
     let mut subs = Vec::new();
@@ -315,10 +375,19 @@ impl MpvController {
         let mut cmd = Command::new(&mpv_bin);
         cmd.arg(format!("--input-ipc-server={ipc_path}"))
             .arg(format!("--force-media-title={}", source.title))
+            .arg("--ytdl=no")
             .arg("--hwdec=auto-safe")
             .arg("--cache=yes")
-            .arg("--demuxer-max-bytes=150MiB")
-            .arg("--demuxer-max-back-bytes=50MiB")
+            .arg("--cache-secs=25")
+            .arg("--cache-pause=yes")
+            .arg("--cache-pause-wait=1")
+            .arg("--stream-buffer-size=1MiB")
+            .arg("--demuxer-readahead-secs=20")
+            .arg("--demuxer-max-bytes=128MiB")
+            .arg("--demuxer-max-back-bytes=40MiB")
+            .arg("--hr-seek-framedrop=yes")
+            .arg("--network-timeout=15")
+            .arg("--demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
             .arg("--sub-auto=fuzzy")
             .arg("--audio-file-auto=fuzzy")
             .arg("--keep-open=no")
@@ -426,25 +495,44 @@ impl MpvController {
                     break;
                 }
 
-                let get_prop = |prop: &str| -> Option<Value> {
-                    ipc_send_raw(&ipc_path, &json!({ "command": ["get_property", prop] }), ctrl.next_id())
-                        .ok()
+                let props = [
+                    "pause",
+                    "time-pos",
+                    "duration",
+                    "volume",
+                    "mute",
+                    "speed",
+                    "sub-delay",
+                    "audio-delay",
+                    "hwdec-current",
+                    "hwdec",
+                    "track-list",
+                    "chapter-list",
+                ];
+                let batch_reqs: Vec<(u64, Value)> = props
+                    .iter()
+                    .map(|p| (ctrl.next_id(), json!({ "command": ["get_property", *p] })))
+                    .collect();
+                let replies = ipc_send_batch(&ipc_path, &batch_reqs).unwrap_or_default();
+                let get_idx = |i: usize| -> Option<Value> {
+                    replies
+                        .get(&batch_reqs[i].0)
                         .and_then(|v| v.get("data").cloned())
                 };
 
-                let paused = get_prop("pause").and_then(|v| v.as_bool());
-                let pos = get_prop("time-pos").and_then(|v| v.as_f64());
-                let dur = get_prop("duration").and_then(|v| v.as_f64());
-                let vol = get_prop("volume").and_then(|v| v.as_f64());
-                let muted = get_prop("mute").and_then(|v| v.as_bool());
-                let speed = get_prop("speed").and_then(|v| v.as_f64());
-                let sub_delay = get_prop("sub-delay").and_then(|v| v.as_f64());
-                let audio_delay = get_prop("audio-delay").and_then(|v| v.as_f64());
-                let hwdec = get_prop("hwdec-current")
-                    .or_else(|| get_prop("hwdec"))
+                let paused = get_idx(0).and_then(|v| v.as_bool());
+                let pos = get_idx(1).and_then(|v| v.as_f64());
+                let dur = get_idx(2).and_then(|v| v.as_f64());
+                let vol = get_idx(3).and_then(|v| v.as_f64());
+                let muted = get_idx(4).and_then(|v| v.as_bool());
+                let speed = get_idx(5).and_then(|v| v.as_f64());
+                let sub_delay = get_idx(6).and_then(|v| v.as_f64());
+                let audio_delay = get_idx(7).and_then(|v| v.as_f64());
+                let hwdec = get_idx(8)
+                    .or_else(|| get_idx(9))
                     .and_then(|v| v.as_str().map(str::to_string));
-                let tracks = get_prop("track-list").map(|v| parse_track_list(&v));
-                let chapters = get_prop("chapter-list").map(|v| parse_chapter_list(&v));
+                let tracks = get_idx(10).map(|v| parse_track_list(&v));
+                let chapters = get_idx(11).map(|v| parse_chapter_list(&v));
 
                 let (save_pos, save_dur) = {
                     let mut st = ctrl.state.lock().unwrap();
