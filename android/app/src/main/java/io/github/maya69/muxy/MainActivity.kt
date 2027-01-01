@@ -286,8 +286,23 @@ private fun MuxyApp(db: MuxyDb) {
         }
     }
 
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     LaunchedEffect(Unit) {
         db.recoverInterruptedTransfers()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        // Auto-start peer host server so paired desktop/Linux peers can immediately stream & download
+        if (!MuxyHostService.isRunning) {
+            MuxyHostService.startSafely(context)
+        }
         reload()
         // Auto-sync peer online/offline state and catalog deltas every 5 seconds
         while (isActive) {
@@ -438,13 +453,12 @@ private fun MuxyApp(db: MuxyDb) {
                             hostRunning = false
                             statusText = "Host service stopped"
                         } else {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                context.startForegroundService(intent)
+                            if (MuxyHostService.startSafely(context)) {
+                                hostRunning = true
+                                statusText = "Host service started on port ${MuxyDefaults.DEFAULT_PORT}"
                             } else {
-                                context.startService(intent)
+                                statusText = MuxyHostService.lastError ?: "Could not start host service"
                             }
-                            hostRunning = true
-                            statusText = "Host service started on port ${MuxyDefaults.DEFAULT_PORT}"
                         }
                     },
                     onScanQr = {

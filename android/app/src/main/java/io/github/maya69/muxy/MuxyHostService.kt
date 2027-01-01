@@ -32,10 +32,18 @@ class MuxyHostService : Service() {
             try {
                 it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
                 isRunning = true
-            } catch (_: Exception) {
+                lastError = null
+                android.util.Log.i("MuxyHost", "Listening on port ${MuxyDefaults.DEFAULT_PORT}")
+            } catch (e: Exception) {
                 isRunning = false
+                lastError = e.message ?: "Failed to bind port ${MuxyDefaults.DEFAULT_PORT}"
+                android.util.Log.e("MuxyHost", "Failed to start host server", e)
             }
         }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -71,6 +79,22 @@ class MuxyHostService : Service() {
         private const val NOTIF_ID = 4782
         @Volatile
         var isRunning: Boolean = false
+        @Volatile
+        var lastError: String? = null
+
+        fun startSafely(context: Context): Boolean = try {
+            val intent = Intent(context, MuxyHostService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        } catch (e: Exception) {
+            lastError = e.message ?: "Could not start host service"
+            android.util.Log.e("MuxyHost", "startForegroundService failed", e)
+            false
+        }
     }
 }
 
