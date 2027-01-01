@@ -8,7 +8,7 @@ import android.os.Build
 import org.json.JSONArray
 import java.util.UUID
 
-class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 1) {
+class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 2) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -103,7 +103,33 @@ class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 
         })
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createWatchProgressTable(db)
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            createWatchProgressTable(db)
+        }
+    }
+
+    private fun createWatchProgressTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watch_progress (
+                canonical_key TEXT PRIMARY KEY,
+                position_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                watched INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                updated_by_device_id TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
 
     fun deviceId(): String = getMeta("device_id") ?: "mx-android"
     fun deviceName(): String = getMeta("device_name") ?: "Android Device"
