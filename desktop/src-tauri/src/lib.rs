@@ -344,7 +344,7 @@ async fn start_peer_server(db: Arc<Database>, port: u16) {
 }
 
 async fn start_heartbeat_loop(db: Arc<Database>, port: u16) {
-    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         interval.tick().await;
         ping_all_peers(db.clone(), port).await;

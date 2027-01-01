@@ -105,7 +105,7 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
-    const timer = window.setInterval(refreshAll, 10_000);
+    const timer = window.setInterval(refreshAll, 3_000);
     return () => window.clearInterval(timer);
   }, [refreshAll]);
 

@@ -72,6 +72,8 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -269,6 +271,17 @@ private fun MuxyApp(db: MuxyDb) {
 
     LaunchedEffect(Unit) {
         reload()
+        // Auto-sync peer online/offline state and catalog deltas every 5 seconds
+        while (isActive) {
+            withContext(Dispatchers.IO) {
+                try {
+                    MuxyPeerClient.syncAllPeers(db)
+                } catch (_: Exception) {
+                }
+            }
+            reload()
+            delay(5000L)
+        }
     }
 
     Box(
@@ -329,8 +342,7 @@ private fun MuxyApp(db: MuxyDb) {
             when (tab) {
                 MuxyTab.HOME -> HomeView(
                     featured = catalog.firstOrNull(),
-                    peerCount = peers.size,
-                    onlineCount = peers.count { it.online },
+                    peers = peers,
                     onWatchFeatured = { featured -> openEntry(featured) },
                     onOpenFolders = { tab = MuxyTab.FOLDERS },
                     onOpenDevices = { tab = MuxyTab.DEVICES }
@@ -392,7 +404,8 @@ private fun MuxyApp(db: MuxyDb) {
                                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                                 setPrompt("Scan the QR code shown on Muxy Desktop / Linux")
                                 setBeepEnabled(false)
-                                setOrientationLocked(false)
+                                setCaptureActivity(PortraitCaptureActivity::class.java)
+                                setOrientationLocked(true)
                             }
                         )
                     },
@@ -483,79 +496,59 @@ private fun MuxyApp(db: MuxyDb) {
 @Composable
 private fun HomeView(
     featured: CatalogEntry?,
-    peerCount: Int,
-    onlineCount: Int,
+    peers: List<PeerDevice>,
     onWatchFeatured: (CatalogEntry) -> Unit,
     onOpenFolders: () -> Unit,
     onOpenDevices: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(32.dp))
-            .background(Ice)
-            .padding(20.dp)
-    ) {
-        Box(
+    // Only show onboarding welcome card when no device is paired AND nothing is indexed
+    if (peers.isEmpty() && featured == null) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(250.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(Brush.linearGradient(listOf(SlateCard, Color(0xFF2D3C49), Obsidian)))
-                .padding(20.dp),
-            contentAlignment = Alignment.BottomStart
+                .clip(RoundedCornerShape(32.dp))
+                .background(Ice)
+                .padding(20.dp)
         ) {
-            Column {
-                Text(
-                    text = if (featured == null) "WELCOME TO MUXY"
-                    else if (featured.online) "ONLINE · ${featured.deviceName.uppercase()}"
-                    else "OFFLINE · ${featured.deviceName.uppercase()}",
-                    color = if (featured?.online == true) OnlineGreen else MutedMeta,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = featured?.item?.title ?: "Ready to Stream & Share",
-                    color = Ice,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Text(
-            text = featured?.let {
-                "${it.item.relativePath} · ${MuxyTitleCleaner.formatBytes(it.item.sizeBytes)}"
-            } ?: "Default downloads: ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}. Add multiple folders or pair your PC/Linux ($onlineCount/$peerCount online).",
-            color = SlateCard,
-            fontSize = 13.sp,
-            lineHeight = 19.sp
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (featured != null) {
-                Button(
-                    onClick = { onWatchFeatured(featured) },
-                    enabled = featured.online,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian, contentColor = Ice),
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    val label = if (!featured.online) "Offline"
-                    else if (featured.progress != null && !featured.progress.watched && featured.progress.positionMs > 5000L)
-                        "Resume ${MuxyStreamHelpers.formatDuration(featured.progress.positionMs)}"
-                    else "Watch"
-                    Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(250.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Brush.linearGradient(listOf(SlateCard, Color(0xFF2D3C49), Obsidian)))
+                    .padding(20.dp),
+                contentAlignment = Alignment.BottomStart
+            ) {
+                Column {
+                    Text(
+                        text = "WELCOME TO MUXY",
+                        color = MutedMeta,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.sp
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Ready to Stream & Share",
+                        color = Ice,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-            } else {
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Text(
+                text = "Pair a PC/Linux device or add media folders. Downloads default to ${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}.",
+                color = SlateCard,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = onOpenDevices,
                     shape = CircleShape,
@@ -564,13 +557,123 @@ private fun HomeView(
                 ) {
                     Text("Pair Device", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
+                OutlinedButton(
+                    onClick = onOpenFolders,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text("Add Folders", color = Obsidian, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
-            OutlinedButton(
-                onClick = onOpenFolders,
-                shape = CircleShape,
-                modifier = Modifier.weight(1f).height(48.dp)
+        }
+        return
+    }
+
+    // Clean Home state once paired / indexed
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (featured != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(SlateCard)
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
+                    .padding(18.dp)
             ) {
-                Text("Add Folders", color = Obsidian, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFF2D3C49), Obsidian)))
+                        .padding(16.dp),
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    Column {
+                        Text(
+                            text = if (featured.online) "ONLINE · ${featured.deviceName.uppercase()}"
+                            else "OFFLINE · ${featured.deviceName.uppercase()}",
+                            color = if (featured.online) OnlineGreen else MutedMeta,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = featured.item.title,
+                            color = Ice,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { onWatchFeatured(featured) },
+                        enabled = featured.online,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = Ice, contentColor = Obsidian),
+                        modifier = Modifier.weight(1f).height(46.dp)
+                    ) {
+                        val label = if (!featured.online) "Offline"
+                        else if (featured.progress != null && !featured.progress.watched && featured.progress.positionMs > 5000L)
+                            "Resume ${MuxyStreamHelpers.formatDuration(featured.progress.positionMs)}"
+                        else "Watch"
+                        Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(SlateCard)
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("No media indexed yet", color = Ice, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Add a folder on your paired device or here to start streaming.",
+                    color = MutedMeta,
+                    fontSize = 13.sp
+                )
+                OutlinedButton(onClick = onOpenFolders, shape = CircleShape) {
+                    Text("Add Folders", color = Ice, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Compact live device status strip
+        peers.forEach { peer ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(SlateCard)
+                    .clickable { onOpenDevices() }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(if (peer.online) OnlineGreen else OfflineGray)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(peer.name, color = Ice, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+                Text(
+                    text = if (peer.online) "Online" else "Offline",
+                    color = if (peer.online) OnlineGreen else MutedMeta,
+                    fontSize = 12.sp
+                )
             }
         }
     }
