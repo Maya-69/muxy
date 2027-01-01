@@ -103,3 +103,38 @@ export interface ScanReport {
   durationMs: number;
   errors: string[];
 }
+
+export type TransferStatus =
+  | "queued"
+  | "running"
+  | "paused"
+  | "verifying"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface TransferJob {
+  id: string;
+  itemId: string;
+  canonicalKey: string;
+  peerId: string;
+  peerName: string;
+  fileName: string;
+  title: string;
+  category: FolderCategory;
+  destPath: string;
+  partPath: string;
+  totalBytes: number;
+  chunkSize: number;
+  totalChunks: number;
+  completedChunks: number;
+  downloadedBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  status: TransferStatus;
+  error?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  concurrency: number;
+  expectedFastHash: string;
+}

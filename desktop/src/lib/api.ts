@@ -7,6 +7,7 @@ import type {
   PlaybackSource,
   ScanReport,
   SharedFolder,
+  TransferJob,
   WatchProgress,
 } from "../types/muxy";
 
@@ -70,6 +71,13 @@ export const muxyApi = {
       title,
     }),
   getLocalStreamToken: () => call<string>("get_local_stream_token"),
+  listTransfers: () => call<TransferJob[]>("list_transfers"),
+  enqueueTransfer: (itemId: string, deviceId: string) =>
+    call<TransferJob>("enqueue_transfer", { itemId, deviceId }),
+  pauseTransfer: (jobId: string) => call<void>("pause_transfer", { jobId }),
+  resumeTransfer: (jobId: string) => call<void>("resume_transfer", { jobId }),
+  cancelTransfer: (jobId: string) => call<void>("cancel_transfer", { jobId }),
+  removeTransfer: (jobId: string) => call<void>("remove_transfer", { jobId }),
   pickFolder: async (): Promise<string | null> => {
     if (!isTauri()) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -108,4 +116,20 @@ export function formatDuration(ms: number): string {
   const s = totalSec % 60;
   if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (bps <= 0) return "0 B/s";
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || seconds < 0) return "—";
+  if (seconds === 0) return "Done";
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
 }

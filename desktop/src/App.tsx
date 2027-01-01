@@ -2,22 +2,33 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowDownToLine,
+  CheckSquare,
   Film,
   FolderOpen,
   FolderPlus,
   HardDrive,
   Laptop,
+  Pause,
   Play,
   QrCode,
   RefreshCw,
   Search,
   Share2,
   Smartphone,
+  Square,
   Trash2,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
-import { formatBytes, formatDuration, formatRelativeTime, muxyApi } from "./lib/api";
+import {
+  formatBytes,
+  formatDuration,
+  formatEta,
+  formatRelativeTime,
+  formatSpeed,
+  muxyApi,
+} from "./lib/api";
 import { VideoPlayerModal } from "./components/VideoPlayerModal";
 import type {
   CatalogEntry,
@@ -28,15 +39,24 @@ import type {
   PlaybackSource,
   ScanReport,
   SharedFolder,
+  TransferJob,
 } from "./types/muxy";
 
-type NavTab = "home" | "movies" | "series" | "anime" | "folders" | "devices";
+type NavTab =
+  | "home"
+  | "movies"
+  | "series"
+  | "anime"
+  | "transfers"
+  | "folders"
+  | "devices";
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "home", label: "Home" },
   { id: "movies", label: "Movies" },
   { id: "series", label: "Series" },
   { id: "anime", label: "Anime" },
+  { id: "transfers", label: "Transfers" },
   { id: "folders", label: "Folders" },
   { id: "devices", label: "Devices" },
 ];
@@ -66,6 +86,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [scanReport, setScanReport] = useState<ScanReport | null>(null);
   const [activePlayback, setActivePlayback] = useState<PlaybackSource | null>(null);
+  const [transfers, setTransfers] = useState<TransferJob[]>([]);
+  const [selectedBatch, setSelectedBatch] = useState<Set<string>>(new Set());
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Add folder form state
   const [folderLabel, setFolderLabel] = useState("");
@@ -81,16 +104,18 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     if (!muxyApi.isTauri()) return;
     try {
-      const [s, f, c, p] = await Promise.all([
+      const [s, f, c, p, t] = await Promise.all([
         muxyApi.getNodeStatus(),
         muxyApi.listFolders(),
         muxyApi.listCatalog(),
         muxyApi.listPeers(),
+        muxyApi.listTransfers(),
       ]);
       setStatus(s);
       setFolders(f);
       setCatalog(c);
       setPeers(p);
+      setTransfers(t);
       setSelected((prev) => {
         if (prev && c.some((item) => item.id === prev.id)) {
           return c.find((item) => item.id === prev.id) ?? prev;
@@ -103,11 +128,33 @@ export default function App() {
     }
   }, []);
 
+  const activeTransferCount = useMemo(
+    () =>
+      transfers.filter(
+        (t) =>
+          t.status === "queued" ||
+          t.status === "running" ||
+          t.status === "verifying",
+      ).length,
+    [transfers],
+  );
+
   useEffect(() => {
     refreshAll();
     const timer = window.setInterval(refreshAll, 3_000);
     return () => window.clearInterval(timer);
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (activeTransferCount === 0 || !muxyApi.isTauri()) return;
+    const fastTimer = window.setInterval(() => {
+      muxyApi
+        .listTransfers()
+        .then(setTransfers)
+        .catch(() => {});
+    }, 1_000);
+    return () => window.clearInterval(fastTimer);
+  }, [activeTransferCount]);
 
   const filteredCatalog = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -252,6 +299,67 @@ export default function App() {
     }
   };
 
+  const handleDownload = async (entry: CatalogEntry) => {
+    if (entry.isLocal || !entry.online) return;
+    setError(null);
+    try {
+      await muxyApi.enqueueTransfer(entry.id, entry.deviceId);
+      setNotice(`Queued "${entry.title}" for resumable download to Downloads/muxy.`);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const toggleBatchItem = (itemId: string) => {
+    setSelectedBatch((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  };
+
+  const handleDownloadBatch = async () => {
+    const targets = catalog.filter(
+      (entry) => selectedBatch.has(entry.id) && !entry.isLocal && entry.online,
+    );
+    if (targets.length === 0) return;
+    setError(null);
+    setBusy(true);
+    try {
+      let queued = 0;
+      for (const entry of targets) {
+        await muxyApi.enqueueTransfer(entry.id, entry.deviceId);
+        queued++;
+      }
+      setSelectedBatch(new Set());
+      setNotice(`Queued ${queued} file(s) for parallel download.`);
+      setActiveTab("transfers");
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTransferAction = async (
+    jobId: string,
+    action: "pause" | "resume" | "cancel" | "remove",
+  ) => {
+    setError(null);
+    try {
+      if (action === "pause") await muxyApi.pauseTransfer(jobId);
+      else if (action === "resume") await muxyApi.resumeTransfer(jobId);
+      else if (action === "cancel") await muxyApi.cancelTransfer(jobId);
+      else await muxyApi.removeTransfer(jobId);
+      await refreshAll();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   return (
     <div className="min-h-screen bg-obsidian text-ice">
       {/* Top Bar */}
@@ -272,6 +380,11 @@ export default function App() {
                   }`}
                 >
                   {item.label}
+                  {item.id === "transfers" && activeTransferCount > 0 && (
+                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-online px-1 text-[10px] font-bold text-obsidian">
+                      {activeTransferCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -315,6 +428,150 @@ export default function App() {
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {notice && (
+          <div className="flex items-center justify-between rounded-2xl border border-online/30 bg-online/10 px-4 py-3 text-sm text-online">
+            <span>{notice}</span>
+            <button
+              onClick={() => setNotice(null)}
+              className="text-xs underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* TRANSFERS TAB */}
+        {activeTab === "transfers" && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-bold">Transfers</h1>
+                <p className="text-sm text-mutedMeta">
+                  Adaptive parallel HTTP Range chunks with BLAKE3 verification & crash resume. Destination:{" "}
+                  <span className="text-ice">{status?.downloadDir ?? "Downloads/muxy"}</span>
+                </p>
+              </div>
+              <button
+                onClick={() => void refreshAll()}
+                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-slateSurface px-4 py-2 text-sm text-ice hover:bg-white/10"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Refresh
+              </button>
+            </div>
+
+            {transfers.length === 0 ? (
+              <div className="rounded-3xl border border-dashed border-white/15 p-12 text-center">
+                <ArrowDownToLine className="mx-auto mb-3 h-8 w-8 text-mutedMeta" />
+                <p className="text-sm text-mutedMeta">
+                  No transfers yet. Select any remote movie or episode and click{" "}
+                  <strong>Download</strong> (or check multiple items for a batch queue).
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {transfers.map((job) => {
+                  const pct =
+                    job.totalBytes > 0
+                      ? Math.min(100, (job.downloadedBytes / job.totalBytes) * 100)
+                      : job.status === "completed"
+                        ? 100
+                        : 0;
+                  const isActive =
+                    job.status === "queued" ||
+                    job.status === "running" ||
+                    job.status === "verifying";
+                  const canResume =
+                    job.status === "paused" || job.status === "failed";
+                  return (
+                    <div
+                      key={job.id}
+                      className="rounded-2xl border border-white/10 bg-slateCard p-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-ice">
+                              {job.title}
+                            </span>
+                            <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-mutedMeta">
+                              {job.status}
+                            </span>
+                            <span className="rounded-full bg-obsidian/70 px-2 py-0.5 text-[10px] font-mono text-mutedMeta">
+                              {job.concurrency}x streams
+                            </span>
+                          </div>
+                          <div className="mt-1 text-xs text-mutedMeta">
+                            From {job.peerName} · {formatBytes(job.downloadedBytes)} /{" "}
+                            {formatBytes(job.totalBytes)}
+                            {job.totalChunks > 0 &&
+                              ` · ${job.completedChunks}/${job.totalChunks} chunks`}
+                            {job.status === "running" &&
+                              ` · ${formatSpeed(job.speedBps)} · ETA ${formatEta(job.etaSeconds)}`}
+                          </div>
+                          {job.error && (
+                            <div className="mt-1 text-xs text-red-300">{job.error}</div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {isActive && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "pause")}
+                              className="inline-flex items-center gap-1 rounded-full border border-white/15 px-3 py-1 text-xs text-ice hover:bg-white/10"
+                            >
+                              <Pause className="h-3.5 w-3.5" />
+                              Pause
+                            </button>
+                          )}
+                          {canResume && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "resume")}
+                              className="inline-flex items-center gap-1 rounded-full bg-ice px-3 py-1 text-xs font-semibold text-obsidian hover:bg-white"
+                            >
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                              Resume
+                            </button>
+                          )}
+                          {(isActive || canResume) && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "cancel")}
+                              className="inline-flex items-center gap-1 rounded-full border border-red-400/20 px-3 py-1 text-xs text-red-300 hover:bg-red-950/40"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Cancel
+                            </button>
+                          )}
+                          {!isActive && (
+                            <button
+                              onClick={() => void handleTransferAction(job.id, "remove")}
+                              className="inline-flex items-center gap-1 rounded-full border border-white/10 px-2.5 py-1 text-xs text-mutedMeta hover:text-ice"
+                              title="Remove from list"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-obsidian">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            job.status === "completed"
+                              ? "bg-online"
+                              : job.status === "failed" || job.status === "cancelled"
+                                ? "bg-red-400"
+                                : "bg-ice"
+                          }`}
+                          style={{ width: `${pct.toFixed(1)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -700,12 +957,12 @@ export default function App() {
                           : "Watch"}
                   </button>
                   <button
-                    disabled={!selected || selected.isLocal}
-                    title="Resumable BLAKE3 transfer arrives in Phase 3"
+                    disabled={!selected || selected.isLocal || !selected.online}
+                    onClick={() => selected && void handleDownload(selected)}
                     className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-obsidian/40 px-5 py-2.5 text-sm text-ice hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <ArrowDownToLine className="h-4 w-4" />
-                    Download
+                    {selected?.isLocal ? "Already Local" : "Download"}
                   </button>
                   <button
                     disabled={!selected}
@@ -728,15 +985,27 @@ export default function App() {
 
             {/* Common Library Grid */}
             <section className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-lg font-semibold">
                   {activeTab === "home"
                     ? "All Devices Library"
                     : `${activeTab[0].toUpperCase()}${activeTab.slice(1)}`}
                 </h2>
-                <span className="text-xs text-mutedMeta">
-                  {filteredCatalog.length} item(s)
-                </span>
+                <div className="flex items-center gap-3">
+                  {selectedBatch.size > 0 && (
+                    <button
+                      onClick={() => void handleDownloadBatch()}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-ice px-4 py-1.5 text-xs font-semibold text-obsidian hover:bg-white disabled:opacity-50"
+                    >
+                      <ArrowDownToLine className="h-3.5 w-3.5" />
+                      Download Selected ({selectedBatch.size})
+                    </button>
+                  )}
+                  <span className="text-xs text-mutedMeta">
+                    {filteredCatalog.length} item(s)
+                  </span>
+                </div>
               </div>
 
               {filteredCatalog.length === 0 ? (
@@ -750,10 +1019,18 @@ export default function App() {
               ) : (
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                   {filteredCatalog.map((item) => (
-                    <button
+                    <div
                       key={item.id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setSelected(item)}
-                      className={`group relative overflow-hidden rounded-2xl border bg-slateCard text-left transition ${
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelected(item);
+                        }
+                      }}
+                      className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-slateCard text-left transition ${
                         selected?.id === item.id
                           ? "border-ice/50"
                           : "border-white/10 hover:border-white/25"
@@ -767,6 +1044,23 @@ export default function App() {
                         >
                           <Film className="h-10 w-10 text-white/20" />
                         </div>
+                        {!item.isLocal && item.online && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleBatchItem(item.id);
+                            }}
+                            title="Select for batch download"
+                            className="absolute left-2 top-2 rounded-lg bg-obsidian/75 p-1 text-ice backdrop-blur-sm hover:bg-obsidian"
+                          >
+                            {selectedBatch.has(item.id) ? (
+                              <CheckSquare className="h-4 w-4 text-online" />
+                            ) : (
+                              <Square className="h-4 w-4 text-white/60" />
+                            )}
+                          </button>
+                        )}
                         {!item.online && (
                           <div className="absolute inset-0 flex items-center justify-center p-3">
                             <span className="inline-flex items-center gap-1.5 rounded-full bg-obsidian/85 px-3 py-1 text-xs font-medium text-ice backdrop-blur-sm">
@@ -810,7 +1104,7 @@ export default function App() {
                           </span>
                         </div>
                       </div>
-                    </button>
+                    </div>
                   ))}
                 </div>
               )}
