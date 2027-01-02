@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val db = MuxyDb(this)
+        val db = MuxyDb.getInstance(this)
         setContent {
             MuxyRoot(db = db)
         }

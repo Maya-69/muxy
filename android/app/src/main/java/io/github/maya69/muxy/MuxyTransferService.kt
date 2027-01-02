@@ -63,7 +63,7 @@ class MuxyTransferService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        db = MuxyDb(this)
+        db = MuxyDb.getInstance(this)
         db.recoverInterruptedTransfers()
         ensureChannel()
     }

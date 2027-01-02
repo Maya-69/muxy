@@ -8,7 +8,17 @@ import android.os.Build
 import org.json.JSONArray
 import java.util.UUID
 
-class MuxyDb(context: Context) : SQLiteOpenHelper(context, "muxy.sqlite", null, 5) {
+class MuxyDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "muxy.sqlite", null, 5) {
+
+    companion object {
+        @Volatile
+        private var instance: MuxyDb? = null
+
+        fun getInstance(context: Context): MuxyDb =
+            instance ?: synchronized(this) {
+                instance ?: MuxyDb(context.applicationContext).also { instance = it }
+            }
+    }
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)

@@ -32,7 +32,7 @@ class MuxyHostService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        db = MuxyDb(this)
+        db = MuxyDb.getInstance(this)
         ensureNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
         server = EmbeddedMuxyServer(this, db, MuxyDefaults.DEFAULT_PORT).also {

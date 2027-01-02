@@ -10,11 +10,15 @@ use crate::models::{
 };
 use crate::metadata::detect_image_mime;
 use crate::net::local_addresses;
+use crate::share::{
+    make_session_cookie_value, render_error_page, render_pin_page, render_watch_page,
+    verify_pin, verify_session_cookie_value,
+};
 use crate::transfer::build_manifest;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rand::RngCore;
@@ -609,6 +613,367 @@ async fn tmdb_key_config_handler(State(state): State<AppState>, headers: HeaderM
     Json(serde_json::json!({ "tmdbApiKey": key })).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Public temporary share link routes (`/s/*` — isolated from `/api/v1/*`)
+// ---------------------------------------------------------------------------
+
+fn parse_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn parse_form_field(body: &str, key: &str) -> Option<String> {
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.replace('+', " ").trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_percent_basic(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn format_expires_in(expires_at_ms: i64) -> String {
+    let remain_sec = (expires_at_ms - now_ms()).max(0) / 1000;
+    if remain_sec < 60 {
+        return "in <1m".into();
+    }
+    let mins = remain_sec / 60;
+    if mins < 60 {
+        return format!("in {mins}m");
+    }
+    let hrs = mins / 60;
+    if hrs < 48 {
+        return format!("in {hrs}h");
+    }
+    format!("in {}d", hrs / 24)
+}
+
+fn validate_active_share(
+    state: &AppState,
+    token: &str,
+) -> Result<crate::models::StoredShareLink, Response> {
+    let stored = match state.db.get_share_link(token) {
+        Ok(Some(s)) => s,
+        _ => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Html(render_error_page(
+                    "Link Not Found",
+                    "This share link does not exist or has been deleted.",
+                )),
+            )
+                .into_response());
+        }
+    };
+    if stored.link.revoked {
+        return Err((
+            StatusCode::GONE,
+            Html(render_error_page(
+                "Link Revoked",
+                "The owner revoked access to this shared video.",
+            )),
+        )
+            .into_response());
+    }
+    if now_ms() >= stored.link.expires_at_ms {
+        return Err((
+            StatusCode::GONE,
+            Html(render_error_page(
+                "Link Expired",
+                "This temporary share link has expired.",
+            )),
+        )
+            .into_response());
+    }
+    Ok(stored)
+}
+
+fn share_pin_authorized(
+    stored: &crate::models::StoredShareLink,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(ref pin_hash) = stored.pin_hash else {
+        return true;
+    };
+    let cookie_name = format!("muxy_s_{}", &stored.link.token[..stored.link.token.len().min(12)]);
+    match parse_cookie(headers, &cookie_name) {
+        Some(val) => verify_session_cookie_value(&stored.link.token, pin_hash, val),
+        None => false,
+    }
+}
+
+async fn share_page_handler(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let stored = match validate_active_share(&state, &token) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !share_pin_authorized(&stored, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_pin_page(&stored.link.token, &stored.link.title, false)),
+        )
+            .into_response();
+    }
+
+    let id = state.db.get_identity(state.port);
+    let subtitles: Vec<(String, String)> = state
+        .db
+        .resolve_local_item(&id.device_id, &stored.link.item_id)
+        .ok()
+        .flatten()
+        .and_then(|(item, root)| safe_resolve_path(&root, &item.relative_path))
+        .map(|p| {
+            find_sidecar_subtitles(&p)
+                .into_iter()
+                .map(|t| (t.id, t.label))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let _ = state.db.record_share_view(&token);
+    Html(render_watch_page(
+        &stored.link,
+        &subtitles,
+        &format_expires_in(stored.link.expires_at_ms),
+    ))
+    .into_response()
+}
+
+async fn share_unlock_handler(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let stored = match validate_active_share(&state, &token) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Some(ref pin_hash) = stored.pin_hash else {
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, format!("/s/{token}"))
+            .body(Body::empty())
+            .unwrap();
+    };
+    let raw = String::from_utf8_lossy(&body);
+    let pin = parse_form_field(&raw, "pin")
+        .map(|s| decode_percent_basic(&s))
+        .unwrap_or_default();
+    if !verify_pin(&token, &pin, pin_hash) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_pin_page(&token, &stored.link.title, true)),
+        )
+            .into_response();
+    }
+    let cookie_name = format!("muxy_s_{}", &token[..token.len().min(12)]);
+    let cookie_val = make_session_cookie_value(&token, pin_hash);
+    let max_age = ((stored.link.expires_at_ms - now_ms()).max(0) / 1000).max(60);
+    let set_cookie = format!(
+        "{cookie_name}={cookie_val}; Path=/s/{token}; Max-Age={max_age}; HttpOnly; SameSite=Lax"
+    );
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, format!("/s/{token}"))
+        .header(header::SET_COOKIE, set_cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn serve_shared_file(
+    state: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+    as_attachment: bool,
+) -> Response {
+    let stored = match validate_active_share(state, token) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !share_pin_authorized(&stored, headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "SHARE_PIN_REQUIRED",
+            "Enter the share PIN before accessing this media.",
+            None,
+        );
+    }
+    if as_attachment && !stored.link.allow_download {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "DOWNLOAD_DISABLED",
+            "Downloads are disabled for this watch-only share link.",
+            None,
+        );
+    }
+    let id = state.db.get_identity(state.port);
+    let (item, folder_root) = match state.db.resolve_local_item(&id.device_id, &stored.link.item_id) {
+        Ok(Some(v)) => v,
+        _ => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "ITEM_NOT_FOUND",
+                "Shared media file is no longer available.",
+                None,
+            );
+        }
+    };
+    let Some(full_path) = safe_resolve_path(&folder_root, &item.relative_path).filter(|p| p.is_file()) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "ITEM_NOT_FOUND",
+            "Shared file is missing on disk.",
+            None,
+        );
+    };
+    let mut file = match File::open(&full_path).await {
+        Ok(f) => f,
+        Err(err) => {
+            return error_response(StatusCode::NOT_FOUND, "IO_ERROR", &err.to_string(), None);
+        }
+    };
+    let total_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(err) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", &err.to_string(), None);
+        }
+    };
+    let mime = content_type_for_path(&full_path);
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end) = match range_header {
+        Some(raw) => match parse_byte_range(raw, total_len) {
+            Ok((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            Err(_) => {
+                let mut resp = error_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "INVALID_RANGE",
+                    "Requested byte range is outside file bounds.",
+                    None,
+                );
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return resp;
+            }
+        },
+        None => (StatusCode::OK, 0, total_len.saturating_sub(1)),
+    };
+    let length = if total_len == 0 { 0 } else { end - start + 1 };
+    if start > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR", &err.to_string(), None);
+        }
+    }
+    let body = Body::from_stream(StreamAdapter {
+        file: file.take(length),
+        buf_size: 512 * 1024,
+        spare: Vec::new(),
+    });
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&length.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+    }
+    if as_attachment {
+        let safe_name = stored.link.file_name.replace(['"', '\\', '\r', '\n'], "_");
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
+            h.insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    resp
+}
+
+async fn share_stream_handler(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_shared_file(&state, &token, &headers, false).await
+}
+
+async fn share_download_handler(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_shared_file(&state, &token, &headers, true).await
+}
+
+async fn share_subtitle_handler(
+    State(state): State<AppState>,
+    AxumPath((token, sub_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let stored = match validate_active_share(&state, &token) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !share_pin_authorized(&stored, &headers) {
+        return error_response(StatusCode::UNAUTHORIZED, "SHARE_PIN_REQUIRED", "PIN required.", None);
+    }
+    let id = state.db.get_identity(state.port);
+    let Some((item, root)) = state.db.resolve_local_item(&id.device_id, &stored.link.item_id).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Item missing.", None);
+    };
+    let Some(path) = safe_resolve_path(&root, &item.relative_path) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "File missing.", None);
+    };
+    let Some(track) = find_sidecar_subtitles(&path).into_iter().find(|t| t.id == sub_id) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Subtitle not found.", None);
+    };
+    match subtitle_to_vtt(std::path::Path::new(&track.path)) {
+        Ok(vtt) => {
+            let mut resp = vtt.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/vtt; charset=utf-8"),
+            );
+            resp
+        }
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "SUBTITLE_ERROR", &err, None),
+    }
+}
+
 async fn shared_metadata_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authorize(&state, &headers) {
         return resp;
@@ -644,6 +1009,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/subtitles/:item_id", get(subtitles_list_handler))
         .route("/api/v1/subtitles/:item_id/:sub_id", get(subtitle_vtt_handler))
         .route("/api/v1/progress/sync", post(progress_sync_handler))
+        // Public temporary share link routes
+        .route("/s/:token", get(share_page_handler))
+        .route("/s/:token/unlock", post(share_unlock_handler))
+        .route("/s/:token/stream", get(share_stream_handler))
+        .route("/s/:token/download", get(share_download_handler))
+        .route("/s/:token/sub/:sub_id", get(share_subtitle_handler))
         .layer(cors)
         .with_state(state)
 }
@@ -796,6 +1167,76 @@ mod tests {
         assert_eq!(art_ok.status(), reqwest::StatusCode::OK);
         assert_eq!(art_ok.headers().get("content-type").unwrap().to_str().unwrap(), "image/jpeg");
         assert_eq!(&art_ok.bytes().await.unwrap()[..], &fake_jpg[..]);
+
+        // 6. Temporary share link: watch-only enforcement, PIN gate, Range streaming, and revoke
+        let pin_hash = crate::share::hash_pin("sharetok1234", "2468");
+        let share = crate::models::ShareLink {
+            token: "sharetok1234".into(),
+            item_id: "vid-1".into(),
+            owner_device_id: id.device_id.clone(),
+            title: "Clip".into(),
+            file_name: "clip.mp4".into(),
+            size_bytes: payload.len() as i64,
+            allow_download: false,
+            has_pin: true,
+            provider: crate::models::ShareProvider::LocalLan,
+            public_url: Some(format!("{base}/s/sharetok1234")),
+            created_at_ms: now_ms(),
+            expires_at_ms: now_ms() + 3_600_000,
+            revoked: false,
+            view_count: 0,
+            last_accessed_ms: None,
+        };
+        db.insert_share_link(&share, Some(&pin_hash)).unwrap();
+
+        // Locked without cookie -> 401
+        let locked = client.get(format!("{base}/s/sharetok1234")).send().await.unwrap();
+        assert_eq!(locked.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let locked_stream = client.get(format!("{base}/s/sharetok1234/stream")).send().await.unwrap();
+        assert_eq!(locked_stream.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unlock with valid PIN cookie
+        let cookie_val = crate::share::make_session_cookie_value("sharetok1234", &pin_hash);
+        let cookie_hdr = format!("muxy_s_sharetok1234={cookie_val}");
+        let page = client
+            .get(format!("{base}/s/sharetok1234"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), reqwest::StatusCode::OK);
+        let page_html = page.text().await.unwrap();
+        assert!(page_html.contains("nodownload"));
+
+        // Watch-only blocks /download with 403
+        let dl_blocked = client
+            .get(format!("{base}/s/sharetok1234/download"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_blocked.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Stream serves exact 206 byte range
+        let s_range = client
+            .get(format!("{base}/s/sharetok1234/stream"))
+            .header(header::COOKIE, &cookie_hdr)
+            .header("Range", "bytes=10-29")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s_range.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&s_range.bytes().await.unwrap()[..], &payload[10..30]);
+
+        // Revoked -> 410 Gone
+        db.revoke_share_link("sharetok1234").unwrap();
+        let revoked_resp = client
+            .get(format!("{base}/s/sharetok1234"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_resp.status(), reqwest::StatusCode::GONE);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

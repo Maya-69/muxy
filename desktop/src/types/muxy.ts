@@ -219,3 +219,32 @@ export interface MpvState {
   chapters: MpvChapter[];
   error?: string;
 }
+
+export type ShareProvider = "tailscale_funnel" | "zrok" | "local_lan";
+
+export interface ShareProviderInfo {
+  id: ShareProvider;
+  name: string;
+  available: boolean;
+  active: boolean;
+  publicBaseUrl?: string;
+  hint?: string;
+}
+
+export interface ShareLink {
+  token: string;
+  itemId: string;
+  ownerDeviceId: string;
+  title: string;
+  fileName: string;
+  sizeBytes: number;
+  allowDownload: boolean;
+  hasPin: boolean;
+  provider: ShareProvider;
+  publicUrl?: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  revoked: boolean;
+  viewCount: number;
+  lastAccessedMs?: number;
+}

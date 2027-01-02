@@ -1,7 +1,8 @@
 use crate::models::{
     is_peer_fresh, now_ms, CatalogDelta, CatalogEntry, DeviceInfo, FolderCategory, LocalIdentity,
-    MediaItem, MediaMetadata, Platform, SharedFolder, StoredPeer, TransferChunk, TransferJob,
-    TransferProgressReport, TransferStatus, WatchProgress, DEFAULT_PORT,
+    MediaItem, MediaMetadata, Platform, ShareLink, ShareProvider, SharedFolder, StoredPeer,
+    StoredShareLink, TransferChunk, TransferJob, TransferProgressReport, TransferStatus,
+    WatchProgress, DEFAULT_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -144,6 +145,24 @@ impl Database {
                 locked INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS share_links (
+                token TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                owner_device_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                allow_download INTEGER NOT NULL DEFAULT 0,
+                pin_hash TEXT,
+                provider TEXT NOT NULL DEFAULT 'tailscale_funnel',
+                public_url TEXT,
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                view_count INTEGER NOT NULL DEFAULT 0,
+                last_accessed_ms INTEGER
+            );
             ",
         )?;
 
@@ -186,6 +205,23 @@ impl Database {
                 match_source TEXT NOT NULL DEFAULT 'parsed',
                 locked INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS share_links (
+                token TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                owner_device_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                allow_download INTEGER NOT NULL DEFAULT 0,
+                pin_hash TEXT,
+                provider TEXT NOT NULL DEFAULT 'tailscale_funnel',
+                public_url TEXT,
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                view_count INTEGER NOT NULL DEFAULT 0,
+                last_accessed_ms INTEGER
             );",
         );
     }
@@ -1753,6 +1789,143 @@ pub fn default_download_dir() -> String {
     "Downloads/muxy".to_string()
 }
 
+impl Database {
+    pub fn insert_share_link(
+        &self,
+        link: &ShareLink,
+        pin_hash: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO share_links (
+                token, item_id, owner_device_id, title, file_name, size_bytes,
+                allow_download, pin_hash, provider, public_url, created_at_ms,
+                expires_at_ms, revoked, view_count, last_accessed_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                link.token,
+                link.item_id,
+                link.owner_device_id,
+                link.title,
+                link.file_name,
+                link.size_bytes,
+                if link.allow_download { 1 } else { 0 },
+                pin_hash,
+                link.provider.as_str(),
+                link.public_url,
+                link.created_at_ms,
+                link.expires_at_ms,
+                if link.revoked { 1 } else { 0 },
+                link.view_count,
+                link.last_accessed_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_share_link(&self, token: &str) -> rusqlite::Result<Option<StoredShareLink>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT token, item_id, owner_device_id, title, file_name, size_bytes,
+                    allow_download, pin_hash, provider, public_url, created_at_ms,
+                    expires_at_ms, revoked, view_count, last_accessed_ms
+             FROM share_links WHERE token=?1",
+            params![token],
+            |r| {
+                let pin_hash: Option<String> = r.get(7)?;
+                let provider_raw: String = r.get(8)?;
+                Ok(StoredShareLink {
+                    link: ShareLink {
+                        token: r.get(0)?,
+                        item_id: r.get(1)?,
+                        owner_device_id: r.get(2)?,
+                        title: r.get(3)?,
+                        file_name: r.get(4)?,
+                        size_bytes: r.get(5)?,
+                        allow_download: r.get::<_, i64>(6)? != 0,
+                        has_pin: pin_hash.is_some(),
+                        provider: ShareProvider::from_str_lossy(&provider_raw),
+                        public_url: r.get(9)?,
+                        created_at_ms: r.get(10)?,
+                        expires_at_ms: r.get(11)?,
+                        revoked: r.get::<_, i64>(12)? != 0,
+                        view_count: r.get(13)?,
+                        last_accessed_ms: r.get(14)?,
+                    },
+                    pin_hash,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn list_share_links(&self) -> rusqlite::Result<Vec<ShareLink>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT token, item_id, owner_device_id, title, file_name, size_bytes,
+                    allow_download, pin_hash, provider, public_url, created_at_ms,
+                    expires_at_ms, revoked, view_count, last_accessed_ms
+             FROM share_links ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pin_hash: Option<String> = r.get(7)?;
+            let provider_raw: String = r.get(8)?;
+            Ok(ShareLink {
+                token: r.get(0)?,
+                item_id: r.get(1)?,
+                owner_device_id: r.get(2)?,
+                title: r.get(3)?,
+                file_name: r.get(4)?,
+                size_bytes: r.get(5)?,
+                allow_download: r.get::<_, i64>(6)? != 0,
+                has_pin: pin_hash.is_some(),
+                provider: ShareProvider::from_str_lossy(&provider_raw),
+                public_url: r.get(9)?,
+                created_at_ms: r.get(10)?,
+                expires_at_ms: r.get(11)?,
+                revoked: r.get::<_, i64>(12)? != 0,
+                view_count: r.get(13)?,
+                last_accessed_ms: r.get(14)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn record_share_view(&self, token: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE share_links SET view_count = view_count + 1, last_accessed_ms = ?1 WHERE token = ?2",
+            params![now_ms(), token],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_share_link(&self, token: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE share_links SET revoked = 1 WHERE token = ?1",
+            params![token],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_share_link(&self, token: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM share_links WHERE token = ?1", params![token])?;
+        Ok(())
+    }
+
+    pub fn count_active_shares_by_provider(&self, provider: ShareProvider) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM share_links WHERE provider = ?1 AND revoked = 0 AND expires_at_ms > ?2",
+            params![provider.as_str(), now_ms()],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,5 +2125,45 @@ mod tests {
         remote_override.metadata_locked = false;
         db.upsert_remote_metadata_from_items(&[remote_override]).unwrap();
         assert_eq!(db.get_media_metadata("m-1").unwrap().unwrap().tmdb_id, Some(693134));
+    }
+
+    #[test]
+    fn share_links_support_watch_only_pin_expiry_and_revoke() {
+        let db = Database::open_in_memory().unwrap();
+        let now = now_ms();
+        let link = ShareLink {
+            token: "tok-share-1".into(),
+            item_id: "item-1".into(),
+            owner_device_id: "dev-1".into(),
+            title: "Sample Film".into(),
+            file_name: "sample.mp4".into(),
+            size_bytes: 123_456,
+            allow_download: false,
+            has_pin: true,
+            provider: ShareProvider::TailscaleFunnel,
+            public_url: Some("https://example.ts.net/s/tok-share-1".into()),
+            created_at_ms: now,
+            expires_at_ms: now + 3_600_000,
+            revoked: false,
+            view_count: 0,
+            last_accessed_ms: None,
+        };
+        db.insert_share_link(&link, Some("pinhash-abc")).unwrap();
+
+        let stored = db.get_share_link("tok-share-1").unwrap().unwrap();
+        assert!(!stored.link.allow_download);
+        assert!(stored.link.has_pin);
+        assert_eq!(stored.pin_hash.as_deref(), Some("pinhash-abc"));
+        assert_eq!(db.count_active_shares_by_provider(ShareProvider::TailscaleFunnel), 1);
+
+        db.record_share_view("tok-share-1").unwrap();
+        assert_eq!(db.get_share_link("tok-share-1").unwrap().unwrap().link.view_count, 1);
+
+        db.revoke_share_link("tok-share-1").unwrap();
+        assert!(db.get_share_link("tok-share-1").unwrap().unwrap().link.revoked);
+        assert_eq!(db.count_active_shares_by_provider(ShareProvider::TailscaleFunnel), 0);
+
+        db.delete_share_link("tok-share-1").unwrap();
+        assert!(db.get_share_link("tok-share-1").unwrap().is_none());
     }
 }

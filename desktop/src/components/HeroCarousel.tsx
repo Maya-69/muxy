@@ -25,6 +25,7 @@ interface Props {
   onWatch: (entry: CatalogEntry) => void;
   onDownload: (entry: CatalogEntry) => void;
   onFixMatch: (entry: CatalogEntry) => void;
+  onShare: (entry: CatalogEntry) => void;
   onOpenFolders: () => void;
 }
 
@@ -36,6 +37,7 @@ export function HeroCarousel({
   onWatch,
   onDownload,
   onFixMatch,
+  onShare,
   onOpenFolders,
 }: Props) {
   if (layout === "compact") return null;
@@ -254,8 +256,9 @@ export function HeroCarousel({
                   <Sparkles className="h-4 w-4" />
                 </button>
                 <button
-                  title="Temporary Share Link (Phase 5)"
-                  className="flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-obsidian/55 text-ice/75 backdrop-blur-md transition hover:bg-white/20 hover:text-ice"
+                  onClick={() => onShare(current)}
+                  title="Create Temporary Share Link"
+                  className="flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-obsidian/55 text-ice/85 backdrop-blur-md transition hover:border-accent/50 hover:bg-accent hover:text-accentInk"
                 >
                   <Share2 className="h-4 w-4" />
                 </button>

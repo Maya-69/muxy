@@ -73,7 +73,7 @@ jobs:
           args: --bundles ${{ matrix.bundles }}
           tagName: ${{ github.ref_name }}
           releaseName: "Muxy ${{ github.ref_name }}"
-          releaseBody: "Automated cross-platform release builds for Windows (`.exe`, `.msi`), Linux (`.AppImage`, `.deb`), and Android (`.apk`)."
+          releaseBody: "Muxy ${{ github.ref_name }} — Cross-platform media hub & fast peer transfer app for Windows (`.exe`, `.msi`), Linux (`.AppImage`, `.deb`), and Android (per-ABI + universal `.apk`). Includes lossless Direct Play (`mpv` / `libmpv`), built-in `aria2c` resumable transfers, TMDB/AniList artwork sync, UI themes, and temporary single-item share links (`Tailscale Funnel` / `zrok`)."
           releaseDraft: true
           prerelease: true
 

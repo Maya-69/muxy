@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Share2,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -41,6 +42,8 @@ import { DevicesView } from "./components/DevicesView";
 import { FixMatchModal } from "./components/FixMatchModal";
 import { HeroCarousel } from "./components/HeroCarousel";
 import { SettingsView } from "./components/SettingsView";
+import { ShareModal } from "./components/ShareModal";
+import { SharesView } from "./components/SharesView";
 import { TheaterPlayerView } from "./components/TheaterPlayerView";
 import {
   applyUiPrefsToDom,
@@ -59,6 +62,8 @@ import type {
   PairingSession,
   PlaybackSource,
   ScanReport,
+  ShareLink,
+  ShareProviderInfo,
   SharedFolder,
   TransferJob,
 } from "./types/muxy";
@@ -70,6 +75,7 @@ type NavTab =
   | "anime"
   | "personal"
   | "transfers"
+  | "shares"
   | "folders"
   | "devices"
   | "settings";
@@ -90,6 +96,7 @@ const PRIMARY_NAV: { id: NavTab; label: string; icon: typeof Home }[] = [
   { id: "anime", label: "Anime", icon: Clapperboard },
   { id: "personal", label: "Personal", icon: UserRound },
   { id: "transfers", label: "Transfers", icon: ArrowLeftRight },
+  { id: "shares", label: "Shares", icon: Share2 },
   { id: "folders", label: "Folders", icon: FolderOpen },
   { id: "devices", label: "Devices", icon: MonitorSmartphone },
 ];
@@ -137,6 +144,9 @@ export default function App() {
   const [enriching, setEnriching] = useState(false);
   const [enrichReport, setEnrichReport] = useState<EnrichReport | null>(null);
   const [fixMatchEntry, setFixMatchEntry] = useState<CatalogEntry | null>(null);
+  const [shareEntry, setShareEntry] = useState<CatalogEntry | null>(null);
+  const [shareLinks, setShareLinks] = useState<ShareLink[]>([]);
+  const [shareProviders, setShareProviders] = useState<ShareProviderInfo[]>([]);
 
   // Add folder form state
   const [folderLabel, setFolderLabel] = useState("");
@@ -156,13 +166,15 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     if (!muxyApi.isTauri()) return;
     try {
-      const [s, f, c, p, t, st] = await Promise.all([
+      const [s, f, c, p, t, st, sl, sp] = await Promise.all([
         muxyApi.getNodeStatus(),
         muxyApi.listFolders(),
         muxyApi.listCatalog(),
         muxyApi.listPeers(),
         muxyApi.listTransfers(),
         muxyApi.getSettings(),
+        muxyApi.listShareLinks().catch(() => [] as ShareLink[]),
+        muxyApi.getShareProviders().catch(() => [] as ShareProviderInfo[]),
       ]);
       setStatus(s);
       setFolders(f);
@@ -170,6 +182,8 @@ export default function App() {
       setPeers(p);
       setTransfers(t);
       setSettings(st);
+      setShareLinks(sl);
+      setShareProviders(sp);
       setError(null);
     } catch (err) {
       setError(String(err));
@@ -840,6 +854,7 @@ export default function App() {
                       onWatch={(entry) => void handleWatch(entry)}
                       onDownload={(entry) => void handleDownload(entry)}
                       onFixMatch={(entry) => setFixMatchEntry(entry)}
+                      onShare={(entry) => setShareEntry(entry)}
                       onOpenFolders={() => navigate("folders")}
                     />
 
@@ -1053,6 +1068,19 @@ export default function App() {
                                         className="flex h-7 w-7 items-center justify-center rounded-full bg-obsidian/75 text-ice backdrop-blur-md hover:bg-accent hover:text-accentInk"
                                       >
                                         <ArrowDownToLine className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                    {item.isLocal && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setShareEntry(item);
+                                        }}
+                                        title="Create Share Link"
+                                        className="flex h-7 w-7 items-center justify-center rounded-full bg-obsidian/75 text-ice backdrop-blur-md hover:bg-accent hover:text-accentInk"
+                                      >
+                                        <Share2 className="h-3.5 w-3.5" />
                                       </button>
                                     )}
                                   </div>
@@ -1308,6 +1336,39 @@ export default function App() {
                   />
                 )}
 
+                {/* SHARES TAB */}
+                {activeTab === "shares" && (
+                  <SharesView
+                    links={shareLinks}
+                    providers={shareProviders}
+                    onRefresh={() => void refreshAll()}
+                    onRevoke={(token) => {
+                      muxyApi
+                        .revokeShareLink(token)
+                        .then(() => {
+                          setNotice("Share link revoked.");
+                          void refreshAll();
+                        })
+                        .catch((err) => setError(String(err)));
+                    }}
+                    onDelete={(token) => {
+                      muxyApi
+                        .deleteShareLink(token)
+                        .then(() => void refreshAll())
+                        .catch((err) => setError(String(err)));
+                    }}
+                    onStopTunnel={(prov) => {
+                      muxyApi
+                        .stopShareTunnel(prov)
+                        .then(() => {
+                          setNotice("Stopped public share tunnel.");
+                          void refreshAll();
+                        })
+                        .catch((err) => setError(String(err)));
+                    }}
+                  />
+                )}
+
                 {/* FOLDERS TAB */}
                 {activeTab === "folders" && (
                   <div className="space-y-6 muxy-enter">
@@ -1500,6 +1561,17 @@ export default function App() {
           onClose={() => setFixMatchEntry(null)}
           onApplied={() => {
             setNotice(`Updated metadata match for "${fixMatchEntry.title}".`);
+            void refreshAll();
+          }}
+        />
+      )}
+
+      {shareEntry && (
+        <ShareModal
+          entry={shareEntry}
+          onClose={() => setShareEntry(null)}
+          onCreated={(link) => {
+            setNotice(`Created temporary share link for "${link.title}".`);
             void refreshAll();
           }}
         />

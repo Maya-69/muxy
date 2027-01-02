@@ -594,3 +594,70 @@ pub struct TransferProgressReport {
     pub status: TransferStatus,
     pub concurrency: usize,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareProvider {
+    TailscaleFunnel,
+    Zrok,
+    LocalLan,
+}
+
+impl ShareProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ShareProvider::TailscaleFunnel => "tailscale_funnel",
+            ShareProvider::Zrok => "zrok",
+            ShareProvider::LocalLan => "local_lan",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.to_lowercase().as_str() {
+            "zrok" => ShareProvider::Zrok,
+            "local_lan" | "lan" | "tailnet" => ShareProvider::LocalLan,
+            _ => ShareProvider::TailscaleFunnel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareProviderInfo {
+    pub id: ShareProvider,
+    pub name: String,
+    pub available: bool,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLink {
+    pub token: String,
+    pub item_id: String,
+    pub owner_device_id: String,
+    pub title: String,
+    pub file_name: String,
+    pub size_bytes: i64,
+    pub allow_download: bool,
+    pub has_pin: bool,
+    pub provider: ShareProvider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked: bool,
+    pub view_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_accessed_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredShareLink {
+    pub link: ShareLink,
+    pub pin_hash: Option<String>,
+}

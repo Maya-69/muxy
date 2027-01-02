@@ -8,6 +8,7 @@ mod net;
 mod parser;
 mod scanner;
 mod server;
+mod share;
 mod transfer;
 
 use db::Database;
@@ -15,7 +16,8 @@ use media::{detect_external_players, find_sidecar_subtitles, is_watched, launch_
 use models::{
     now_ms, CatalogEntry, DeviceInfo, EnrichReport, FolderCategory, MetadataCandidate,
     MpvState, MuxySettings, NodeStatus, PairingSession, Platform, PlaybackSource, ScanReport,
-    SharedFolder, SubtitleTrack, TransferJob, WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
+    ShareLink, ShareProvider, ShareProviderInfo, SharedFolder, SubtitleTrack, TransferJob,
+    WatchProgress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use mpv::MpvController;
 use net::{
@@ -24,6 +26,7 @@ use net::{
 };
 use rand::Rng;
 use server::{build_router, AppState};
+use share::ShareManager;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +41,7 @@ pub struct ManagedCore {
     pub port: u16,
     pub transfers: Arc<TransferManager>,
     pub mpv: Arc<MpvController>,
+    pub shares: Arc<ShareManager>,
     pub app_data_dir: PathBuf,
 }
 
@@ -585,12 +589,14 @@ pub fn run() {
             let art_dir = metadata::artwork_dir(&app_data_dir);
             let _ = std::fs::create_dir_all(&art_dir);
             let mpv_ctrl = Arc::new(MpvController::new(&app_data_dir));
+            let share_mgr = Arc::new(ShareManager::new());
 
             app.manage(ManagedCore {
                 db: db.clone(),
                 port,
                 transfers: transfers.clone(),
                 mpv: mpv_ctrl,
+                shares: share_mgr,
                 app_data_dir: app_data_dir.clone(),
             });
 
@@ -697,9 +703,112 @@ pub fn run() {
             search_metadata_matches,
             apply_metadata_match,
             clear_metadata_match,
+            get_share_providers,
+            create_share_link,
+            list_share_links,
+            revoke_share_link,
+            delete_share_link,
+            stop_share_tunnel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running muxy");
+}
+
+#[tauri::command]
+fn get_share_providers(core: State<'_, ManagedCore>) -> Vec<ShareProviderInfo> {
+    core.shares.detect_providers(core.port)
+}
+
+#[tauri::command]
+async fn create_share_link(
+    core: State<'_, ManagedCore>,
+    item_id: String,
+    provider: ShareProvider,
+    expiry_hours: i64,
+    allow_download: bool,
+    pin: Option<String>,
+) -> Result<ShareLink, String> {
+    let db = core.db.clone();
+    let shares = core.shares.clone();
+    let port = core.port;
+    tokio::task::spawn_blocking(move || {
+        let id = db.get_identity(port);
+        let (item, _folder_root) = db
+            .resolve_local_item(&id.device_id, &item_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "Only files stored on this device can be shared via a public link. Download the file here first or share it from its host device."
+                    .to_string()
+            })?;
+
+        let base_url = shares.ensure_tunnel(provider, port)?;
+        let token = share::mint_share_token();
+        let clamped_hours = expiry_hours.clamp(1, 24 * 30);
+        let now = now_ms();
+        let clean_pin = pin
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let pin_hash = clean_pin.as_deref().map(|p| share::hash_pin(&token, p));
+        let file_name = std::path::Path::new(&item.relative_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&item.title)
+            .to_string();
+
+        let link = ShareLink {
+            token: token.clone(),
+            item_id: item.id,
+            owner_device_id: id.device_id,
+            title: item.title,
+            file_name,
+            size_bytes: item.size_bytes,
+            allow_download,
+            has_pin: pin_hash.is_some(),
+            provider,
+            public_url: Some(format!("{}/s/{token}", base_url.trim_end_matches('/'))),
+            created_at_ms: now,
+            expires_at_ms: now + clamped_hours * 3_600_000,
+            revoked: false,
+            view_count: 0,
+            last_accessed_ms: None,
+        };
+        db.insert_share_link(&link, pin_hash.as_deref())
+            .map_err(|e| e.to_string())?;
+        Ok(link)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_share_links(core: State<'_, ManagedCore>) -> Result<Vec<ShareLink>, String> {
+    core.db.list_share_links().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn revoke_share_link(core: State<'_, ManagedCore>, token: String) -> Result<(), String> {
+    let provider = core
+        .db
+        .get_share_link(&token)
+        .map_err(|e| e.to_string())?
+        .map(|s| s.link.provider);
+    core.db.revoke_share_link(&token).map_err(|e| e.to_string())?;
+    if let Some(p) = provider {
+        if core.db.count_active_shares_by_provider(p) == 0 {
+            let _ = core.shares.stop_tunnel(p);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_share_link(core: State<'_, ManagedCore>, token: String) -> Result<(), String> {
+    core.db.delete_share_link(&token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_share_tunnel(core: State<'_, ManagedCore>, provider: ShareProvider) -> Result<(), String> {
+    core.shares.stop_tunnel(provider)
 }
 
 #[cfg(test)]

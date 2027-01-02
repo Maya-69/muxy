@@ -10,6 +10,9 @@ import type {
   PairingSession,
   PlaybackSource,
   ScanReport,
+  ShareLink,
+  ShareProvider,
+  ShareProviderInfo,
   SharedFolder,
   TransferJob,
   WatchProgress,
@@ -111,6 +114,28 @@ export const muxyApi = {
     }),
   clearMetadataMatch: (itemId: string) =>
     call<void>("clear_metadata_match", { itemId }),
+  getShareProviders: () => call<ShareProviderInfo[]>("get_share_providers"),
+  createShareLink: (
+    itemId: string,
+    provider: ShareProvider,
+    expiryHours: number,
+    allowDownload: boolean,
+    pin?: string,
+  ) =>
+    call<ShareLink>("create_share_link", {
+      itemId,
+      provider,
+      expiryHours,
+      allowDownload,
+      pin: pin && pin.trim().length > 0 ? pin.trim() : null,
+    }),
+  listShareLinks: () => call<ShareLink[]>("list_share_links"),
+  revokeShareLink: (token: string) =>
+    call<void>("revoke_share_link", { token }),
+  deleteShareLink: (token: string) =>
+    call<void>("delete_share_link", { token }),
+  stopShareTunnel: (provider: ShareProvider) =>
+    call<void>("stop_share_tunnel", { provider }),
   getPeerFolders: (peerId: string) =>
     call<SharedFolder[]>("get_peer_folders", { peerId }),
   mpvPlay: (itemId: string, deviceId: string) =>
