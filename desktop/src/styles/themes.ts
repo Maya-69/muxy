@@ -2,6 +2,7 @@ export type ThemeId =
   | "midnight-gold"
   | "sunset-ambient"
   | "obsidian-ice"
+  | "noir-cream"
   | "cinema-ember"
   | "nordic-teal"
   | "aurora-violet";
@@ -97,6 +98,26 @@ export const THEME_PALETTES: ThemePalette[] = [
       "--mx-offline-rgb": "107 114 128",
       "--mx-glow-a": "148 163 184",
       "--mx-glow-b": "96 165 250",
+    },
+  },
+  {
+    id: "noir-cream",
+    name: "Noir Cream",
+    tagline: "Pitch black OLED & vintage bone cream",
+    swatches: ["#000000", "#161614", "#F1EDE1"],
+    vars: {
+      "--mx-bg-rgb": "0 0 0",
+      "--mx-sidebar-rgb": "5 5 5",
+      "--mx-surface-rgb": "14 14 13",
+      "--mx-card-rgb": "22 22 20",
+      "--mx-text-rgb": "241 237 225",
+      "--mx-muted-rgb": "154 149 135",
+      "--mx-accent-rgb": "241 237 225",
+      "--mx-accent-ink-rgb": "0 0 0",
+      "--mx-online-rgb": "74 222 128",
+      "--mx-offline-rgb": "107 104 96",
+      "--mx-glow-a": "234 226 204",
+      "--mx-glow-b": "138 130 114",
     },
   },
   {

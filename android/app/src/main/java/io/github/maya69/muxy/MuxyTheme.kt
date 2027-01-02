@@ -42,6 +42,20 @@ val MUXY_THEMES = listOf(
         accentInk = Color(0xFF0D1014)
     ),
     MuxyPalette(
+        id = "noir-cream",
+        name = "Noir Cream",
+        tagline = "Pitch black OLED & vintage cream",
+        bg = Color(0xFF000000),
+        navBg = Color(0xFF050505),
+        surface = Color(0xFF0E0E0D),
+        card = Color(0xFF161614),
+        text = Color(0xFFF1EDE1),
+        muted = Color(0xFF9A9587),
+        accent = Color(0xFFF1EDE1),
+        accentInk = Color(0xFF000000),
+        offline = Color(0xFF6B6860)
+    ),
+    MuxyPalette(
         id = "midnight-indigo",
         name = "Midnight Indigo",
         tagline = "Mockup · Deep night & violet",

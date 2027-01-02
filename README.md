@@ -10,19 +10,19 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Windows_%7C_Linux_%7C_Android-0D1014?style=for-the-badge&logo=windows&logoColor=E6EDF3" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Tauri_v2-161B22?style=for-the-badge&logo=tauri&logoColor=E6EDF3" alt="Tauri v2" />
-  <img src="https://img.shields.io/badge/Rust-161B22?style=for-the-badge&logo=rust&logoColor=E6EDF3" alt="Rust" />
-  <img src="https://img.shields.io/badge/Kotlin_%2B_Compose-161B22?style=for-the-badge&logo=kotlin&logoColor=E6EDF3" alt="Kotlin and Compose" />
-  <img src="https://img.shields.io/badge/License-MIT-161B22?style=for-the-badge&logoColor=E6EDF3" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Windows_%7C_Linux_%7C_Android-000000?style=for-the-badge&logo=windows&logoColor=F1EDE1" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Tauri_v2-161614?style=for-the-badge&logo=tauri&logoColor=F1EDE1" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/Rust-161614?style=for-the-badge&logo=rust&logoColor=F1EDE1" alt="Rust" />
+  <img src="https://img.shields.io/badge/Kotlin_%2B_Compose-161614?style=for-the-badge&logo=kotlin&logoColor=F1EDE1" alt="Kotlin and Compose" />
+  <img src="https://img.shields.io/badge/License-MIT-161614?style=for-the-badge&logoColor=F1EDE1" alt="MIT License" />
 </p>
 
 <p>
   <a href="https://github.com/Maya-69/muxy/releases/tag/v0.1.0">
-    <img src="https://img.shields.io/badge/Download_v0.1.0-60A5FA?style=for-the-badge&logo=github&logoColor=0D1014" alt="Download v0.1.0" />
+    <img src="https://img.shields.io/badge/Download_v0.1.0-F1EDE1?style=for-the-badge&logo=github&logoColor=000000" alt="Download v0.1.0" />
   </a>
   <a href="https://github.com/Maya-69/muxy/releases">
-    <img src="https://img.shields.io/badge/All_Releases-1F2731?style=for-the-badge&logo=rocket&logoColor=E6EDF3" alt="All Releases" />
+    <img src="https://img.shields.io/badge/All_Releases-161614?style=for-the-badge&logo=rocket&logoColor=F1EDE1" alt="All Releases" />
   </a>
 </p>
 
@@ -55,7 +55,7 @@ flowchart LR
 - **Automatic Artwork & Thumbnails** — Pure-Rust filename parser pairs with **AniList** GraphQL (no API key) and **TMDB** v3 (user-provided key), caches posters across paired peers, extracts non-black video frames with `ffmpeg`, and supports manual *Fix Match*.
 - **Quick PIN & QR Pairing** — Mutual one-time pairing via 6-digit PIN or portrait QR scanner, plus automatic LAN/Tailscale presence detection with flap protection.
 - **Temporary Single-Item Share Links** — Share a single local file via **Tailscale Funnel** (scoped strictly to `/s/*`), optional **`openziti/zrok`**, or **Local Wi-Fi / LAN** — with watch-only default, optional download toggle, expiry (`2h` / `24h` / `7d`), optional BLAKE3-hashed PIN, auto-remuxing for browser-incompatible audio/containers, and instant revoke.
-- **Six Built-In Themes** — Ships with **Obsidian Ice** as default alongside *Midnight Gold*, *Sunset Ambient*, *Cinema Ember*, *Nordic Teal*, and *Aurora Violet* on both Desktop and Android.
+- **Seven Built-In Themes** — Ships with **Obsidian Ice** as default alongside **Noir Cream** (pitch-black OLED &amp; vintage cream), *Midnight Gold*, *Sunset Ambient*, *Cinema Ember*, *Nordic Teal*, and *Aurora Violet* on Desktop and Android.
 
 ---
 
@@ -152,6 +152,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and [TODO.md](TODO.md) for th
 ---
 
 <p align="center">
+  <img src="docs/icon.png" width="48" alt="Muxy" /><br/>
   <b>Muxy</b><br/>
   <sub>Built by</sub><br/>
   <b><a href="https://github.com/Maya-69">Mayuresh Sawant</a></b> · <a href="mailto:sawantmayuresh2006@gmail.com">sawantmayuresh2006@gmail.com</a>

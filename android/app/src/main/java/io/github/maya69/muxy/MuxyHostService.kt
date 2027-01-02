@@ -77,7 +77,7 @@ class MuxyHostService : Service() {
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Muxy is active")
             .setContentText("Sharing library on port ${MuxyDefaults.DEFAULT_PORT}")
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setSmallIcon(R.drawable.ic_stat_muxy)
             .setOngoing(true)
             .build()
 

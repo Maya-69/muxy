@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,9 +68,12 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -459,13 +463,34 @@ private fun MuxyApp(
                         Icon(MuxyIcons.Settings, contentDescription = "Settings", tint = p.text, modifier = Modifier.size(19.dp))
                     }
 
-                    Text(
-                        text = if (tab == MuxyTab.HOME) "muxy" else tab.label,
-                        color = p.text,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.3.sp
-                    )
+                    if (tab == MuxyTab.HOME) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_stat_muxy),
+                                contentDescription = "Muxy logo",
+                                tint = p.text,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_muxy_wordmark),
+                                contentDescription = "muxy",
+                                colorFilter = ColorFilter.tint(p.text),
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.height(22.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = tab.label,
+                            color = p.text,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.3.sp
+                        )
+                    }
 
                     Box(
                         modifier = Modifier

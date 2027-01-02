@@ -544,14 +544,20 @@ export default function App() {
           {/* Brand Logo */}
           <button
             onClick={() => navigate("home")}
-            className="mb-7 flex items-center gap-2.5 px-2 text-left"
+            className="mb-7 flex items-center gap-2.5 px-2 text-left group"
           >
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-accent text-accentInk shadow-lg">
-              <Play className="ml-0.5 h-4 w-4 fill-current" />
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-black ring-1 ring-white/15 shadow-lg transition group-hover:scale-105">
+              <img
+                src="/muxy-logo.png"
+                alt="Muxy logo"
+                className="h-7 w-7 object-contain"
+              />
             </span>
-            <span className="text-xl font-bold tracking-tight text-ice">
-              muxy
-            </span>
+            <img
+              src="/muxy-wordmark.png"
+              alt="muxy"
+              className="h-6 w-auto object-contain opacity-95 transition group-hover:opacity-100"
+            />
           </button>
 
           {/* Primary Nav */}
