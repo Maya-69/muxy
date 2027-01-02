@@ -35,12 +35,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -72,10 +71,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.lerp
 import androidx.documentfile.provider.DocumentFile
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -90,7 +89,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
-import kotlin.math.absoluteValue
 
 private enum class MuxyTab(val label: String, val icon: ImageVector) {
     HOME("Home", MuxyIcons.Home),
@@ -506,12 +504,12 @@ private fun MuxyApp(
                     )
                 }
 
-                // Smooth animated tab content
+                // Smooth animated tab content (Home renders edge-to-edge for peeking horizontal shelves)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
+                        .padding(horizontal = if (tab == MuxyTab.HOME) 0.dp else 18.dp)
                 ) {
                     AnimatedContent(
                         targetState = tab,
@@ -528,10 +526,12 @@ private fun MuxyApp(
                             MuxyTab.HOME -> HomeScreen(
                                 catalog = catalog,
                                 peers = peers,
-                                animationsEnabled = animationsEnabled,
                                 onSelectEntry = { selectedDetail = it },
                                 onPlayEntry = { openEntry(it) },
-                                onViewAllLibrary = { tab = MuxyTab.LIBRARY },
+                                onViewAllCategory = { filter ->
+                                    libraryFilter = filter
+                                    tab = MuxyTab.LIBRARY
+                                },
                                 onOpenFolders = { tab = MuxyTab.FOLDERS },
                                 onOpenDevices = { tab = MuxyTab.DEVICES }
                             )
@@ -734,10 +734,9 @@ private fun MuxyApp(
 private fun HomeScreen(
     catalog: List<CatalogEntry>,
     peers: List<PeerDevice>,
-    animationsEnabled: Boolean,
     onSelectEntry: (CatalogEntry) -> Unit,
     onPlayEntry: (CatalogEntry) -> Unit,
-    onViewAllLibrary: () -> Unit,
+    onViewAllCategory: (String) -> Unit,
     onOpenFolders: () -> Unit,
     onOpenDevices: () -> Unit
 ) {
@@ -748,7 +747,7 @@ private fun HomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(vertical = 20.dp),
+                .padding(horizontal = 18.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.Center
         ) {
             Column(
@@ -791,242 +790,378 @@ private fun HomeScreen(
         return
     }
 
-    val featured = remember(catalog) { catalog.take(10) }
     val continueWatching = remember(catalog) {
         catalog
             .filter { it.progress != null && !it.progress!!.watched && it.progress!!.positionMs > 5000L && it.progress!!.durationMs > 0L }
             .sortedByDescending { it.progress?.updatedAtMs ?: 0L }
-            .take(5)
+            .take(12)
+    }
+    val recentlyAdded = remember(catalog) {
+        catalog
+            .sortedByDescending { maxOf(it.item.mtimeMs, it.item.updatedAtMs) }
+            .take(16)
+    }
+    val categoryShelves = remember(catalog) {
+        listOf(
+            FolderCategory.MOVIES,
+            FolderCategory.SERIES,
+            FolderCategory.ANIME,
+            FolderCategory.PERSONAL
+        ).mapNotNull { cat ->
+            val items = catalog.filter { it.item.category == cat }.take(16)
+            if (items.isNotEmpty()) cat to items else null
+        }
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp)
+        verticalArrangement = Arrangement.spacedBy(22.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)
     ) {
-        // Snap-centered Peeking Poster Carousel (Reference Screen 1!)
-        if (featured.isNotEmpty()) {
-            item {
-                val pagerState = rememberPagerState(pageCount = { featured.size })
-                HorizontalPager(
-                    state = pagerState,
-                    contentPadding = PaddingValues(horizontal = 46.dp),
-                    pageSpacing = 14.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) { page ->
-                    val entry = featured[page]
-                    val art = entry.item.posterUrl ?: entry.item.backdropUrl ?: entry.item.thumbnailUrl
-                    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
-                    val scale = if (animationsEnabled) lerp(0.88f, 1f, (1f - pageOffset.coerceIn(0f, 1f))) else 1f
-                    val alpha = if (animationsEnabled) lerp(0.55f, 1f, (1f - pageOffset.coerceIn(0f, 1f))) else 1f
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(0.70f)
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                                this.alpha = alpha
-                            }
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(p.card)
-                            .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(24.dp))
-                            .clickable { onSelectEntry(entry) }
-                    ) {
-                        if (!art.isNullOrBlank()) {
-                            MuxyArtworkImage(
-                                url = art,
-                                contentDescription = entry.item.title,
-                                modifier = if (entry.online) Modifier.fillMaxSize()
-                                else Modifier.fillMaxSize().alpha(0.45f).blur(8.dp)
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Brush.verticalGradient(listOf(p.card, p.surface, p.bg)))
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Brush.verticalGradient(0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.85f)))
-                        )
-
-                        // Online/Offline pill top-right
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(12.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.55f))
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (entry.online) p.online else p.offline)
-                            )
-                            Text(
-                                text = if (entry.online) entry.deviceName else "Offline",
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(16.dp)
-                        ) {
-                            Text(
-                                text = entry.item.title,
-                                color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val sub = listOfNotNull(
-                                entry.item.year?.toString(),
-                                entry.item.rating?.let { "★ %.1f".format(it) },
-                                entry.item.genres.firstOrNull()
-                            ).joinToString(" · ")
-                            if (sub.isNotBlank()) {
-                                Text(sub, color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Continue Watching Section (Reference Screen 1!)
+        // Continue Watching horizontal shelf (shown when there are in-progress items)
         if (continueWatching.isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Continue Watching", color = p.text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        "View all",
-                        color = p.muted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.clickable(onClick = onViewAllLibrary)
+            item(key = "cw-section") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ShelfHeader(
+                        title = "Continue Watching",
+                        actionLabel = "View All",
+                        onAction = { onViewAllCategory("All") }
                     )
-                }
-            }
-
-            items(continueWatching, key = { "cw-${it.item.id}" }) { entry ->
-                val thumb = entry.item.backdropUrl ?: entry.item.thumbnailUrl ?: entry.item.posterUrl
-                val prog = entry.progress!!
-                val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(p.card)
-                        .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(20.dp))
-                        .clickable { if (entry.online) onPlayEntry(entry) else onSelectEntry(entry) }
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 124.dp, height = 78.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(p.bg),
-                        contentAlignment = Alignment.Center
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (!thumb.isNullOrBlank()) {
-                            MuxyArtworkImage(
-                                url = thumb,
-                                contentDescription = entry.item.title,
-                                modifier = if (entry.online) Modifier.fillMaxSize()
-                                else Modifier.fillMaxSize().alpha(0.45f).blur(5.dp)
+                        items(continueWatching, key = { "cw-${it.item.id}" }) { entry ->
+                            ContinueWatchingCard(
+                                entry = entry,
+                                onClick = { if (entry.online) onPlayEntry(entry) else onSelectEntry(entry) }
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.85f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(MuxyIcons.Play, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            entry.item.title,
-                            color = p.text,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "${MuxyStreamHelpers.formatDuration(prog.positionMs)} / ${MuxyStreamHelpers.formatDuration(prog.durationMs)}",
-                            color = p.muted,
-                            fontSize = 11.sp
-                        )
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            color = p.accent,
-                            trackColor = p.bg,
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape)
-                        )
                     }
                 }
             }
         }
 
-        // Compact Device Status Pills
-        if (peers.isNotEmpty()) {
-            item {
-                Text("Connected Devices", color = p.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        // Recently Added horizontal poster shelf
+        if (recentlyAdded.isNotEmpty()) {
+            item(key = "recent-section") {
+                PosterShelfSection(
+                    title = "Recently Added",
+                    items = recentlyAdded,
+                    onViewAll = { onViewAllCategory("All") },
+                    onSelectEntry = onSelectEntry
+                )
             }
-            items(peers, key = { "peer-${it.id}" }) { peer ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(p.surface)
-                        .clickable { onOpenDevices() }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (peer.online) p.online else p.offline)
-                        )
-                        Text(peer.name, color = p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+
+        // Category horizontal poster shelves (Movies, Series, Anime, Personal)
+        items(categoryShelves, key = { "cat-${it.first.wire}" }) { (category, entries) ->
+            PosterShelfSection(
+                title = category.label,
+                items = entries,
+                onViewAll = { onViewAllCategory(category.label) },
+                onSelectEntry = onSelectEntry
+            )
+        }
+
+        // Compact Connected Devices row
+        if (peers.isNotEmpty()) {
+            item(key = "devices-section") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ShelfHeader(
+                        title = "Devices",
+                        actionLabel = "Manage",
+                        onAction = onOpenDevices
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(peers, key = { "peer-${it.id}" }) { peer ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(p.surface)
+                                    .border(0.5.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                                    .clickable(onClick = onOpenDevices)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (peer.online) p.online else p.offline)
+                                )
+                                Text(
+                                    peer.name,
+                                    color = p.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    if (peer.online) "Online" else "Offline",
+                                    color = if (peer.online) p.online else p.muted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfHeader(
+    title: String,
+    actionLabel: String,
+    onAction: () -> Unit
+) {
+    val p = LocalMuxyPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            color = p.text,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.2).sp
+        )
+        Text(
+            text = actionLabel,
+            color = p.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onAction)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun PosterShelfSection(
+    title: String,
+    items: List<CatalogEntry>,
+    onViewAll: () -> Unit,
+    onSelectEntry: (CatalogEntry) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        ShelfHeader(
+            title = title,
+            actionLabel = "View All",
+            onAction = onViewAll
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(items, key = { "$title-${it.item.id}" }) { entry ->
+                ShelfPosterCard(
+                    entry = entry,
+                    onClick = { onSelectEntry(entry) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfPosterCard(
+    entry: CatalogEntry,
+    onClick: () -> Unit
+) {
+    val p = LocalMuxyPalette.current
+    val art = entry.item.posterUrl ?: entry.item.backdropUrl ?: entry.item.thumbnailUrl
+    val prog = entry.progress
+
+    Column(
+        modifier = Modifier
+            .width(118.dp)
+            .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.67f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(p.card)
+                .border(0.5.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!art.isNullOrBlank()) {
+                MuxyArtworkImage(
+                    url = art,
+                    contentDescription = entry.item.title,
+                    modifier = if (entry.online) Modifier.fillMaxSize()
+                    else Modifier.fillMaxSize().alpha(0.42f).blur(6.dp)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Brush.verticalGradient(listOf(p.card, p.surface))),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
-                        if (peer.online) "Online" else "Offline",
-                        color = if (peer.online) p.online else p.muted,
-                        fontSize = 11.sp
+                        text = entry.item.title.take(1).uppercase(),
+                        color = p.muted.copy(alpha = 0.6f),
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
+
+            if (!entry.online) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text("Offline", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (prog != null && prog.watched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(p.online),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(MuxyIcons.Check, contentDescription = "Watched", tint = p.bg, modifier = Modifier.size(11.dp))
+                }
+            } else if (prog != null && prog.durationMs > 0L && prog.positionMs > 5000L) {
+                val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.6f))
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth(frac).height(3.dp).background(p.accent))
+                }
+            }
         }
+
+        Text(
+            text = entry.item.title,
+            color = p.text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 15.sp,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun ContinueWatchingCard(
+    entry: CatalogEntry,
+    onClick: () -> Unit
+) {
+    val p = LocalMuxyPalette.current
+    val thumb = entry.item.backdropUrl ?: entry.item.thumbnailUrl ?: entry.item.posterUrl
+    val prog = entry.progress!!
+    val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+
+    Column(
+        modifier = Modifier
+            .width(220.dp)
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(p.card)
+                .border(0.5.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!thumb.isNullOrBlank()) {
+                MuxyArtworkImage(
+                    url = thumb,
+                    contentDescription = entry.item.title,
+                    modifier = if (entry.online) Modifier.fillMaxSize()
+                    else Modifier.fillMaxSize().alpha(0.42f).blur(5.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Brush.verticalGradient(0.4f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.6f)))
+            )
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.58f))
+                    .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(MuxyIcons.Play, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+            }
+            if (!entry.online) {
+                Text(
+                    "Offline",
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .height(3.5.dp)
+                    .background(Color.White.copy(alpha = 0.22f))
+            ) {
+                Box(modifier = Modifier.fillMaxWidth(frac).height(3.5.dp).background(p.accent))
+            }
+        }
+        Text(
+            text = entry.item.title,
+            color = p.text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = "${MuxyStreamHelpers.formatDuration(prog.positionMs)} / ${MuxyStreamHelpers.formatDuration(prog.durationMs)} · ${entry.deviceName}",
+            color = p.muted,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
