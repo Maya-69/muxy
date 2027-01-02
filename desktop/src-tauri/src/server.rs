@@ -11,8 +11,9 @@ use crate::models::{
 use crate::metadata::detect_image_mime;
 use crate::net::local_addresses;
 use crate::share::{
-    make_session_cookie_value, render_error_page, render_pin_page, render_watch_page,
-    verify_pin, verify_session_cookie_value,
+    build_compat_ffmpeg_cmd, classify_media_probe, ffmpeg_available, make_session_cookie_value,
+    probe_media, render_error_page, render_pin_page, render_watch_page, verify_pin,
+    verify_session_cookie_value,
 };
 use crate::transfer::build_manifest;
 use axum::body::Body;
@@ -730,9 +731,16 @@ fn share_pin_authorized(
     }
 }
 
+#[derive(Deserialize)]
+struct SharePageQuery {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 async fn share_page_handler(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
+    Query(query): Query<SharePageQuery>,
     headers: HeaderMap,
 ) -> Response {
     let stored = match validate_active_share(&state, &token) {
@@ -748,27 +756,180 @@ async fn share_page_handler(
     }
 
     let id = state.db.get_identity(state.port);
-    let subtitles: Vec<(String, String)> = state
+    let resolved_path = state
         .db
         .resolve_local_item(&id.device_id, &stored.link.item_id)
         .ok()
         .flatten()
-        .and_then(|(item, root)| safe_resolve_path(&root, &item.relative_path))
+        .and_then(|(item, root)| safe_resolve_path(&root, &item.relative_path));
+
+    let subtitles: Vec<(String, String)> = resolved_path
+        .as_ref()
         .map(|p| {
-            find_sidecar_subtitles(&p)
+            find_sidecar_subtitles(p)
                 .into_iter()
                 .map(|t| (t.id, t.label))
                 .collect()
         })
         .unwrap_or_default();
 
+    let (compat_available, use_compat, stream_note) = match resolved_path.clone() {
+        Some(path) => {
+            let can_ff = tokio::task::spawn_blocking(ffmpeg_available)
+                .await
+                .unwrap_or(false);
+            let probe = if can_ff {
+                let p_clone = path.clone();
+                tokio::task::spawn_blocking(move || probe_media(&p_clone))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let forced = query.mode.as_deref();
+            let auto_compat = probe.as_ref().map(|p| p.needs_remux).unwrap_or(false);
+            let use_c = match forced {
+                Some("orig") => false,
+                Some("compat") => can_ff,
+                _ => can_ff && auto_compat,
+            };
+            let note = if use_c {
+                match probe.as_ref() {
+                    Some(p) if !p.needs_video_transcode && p.needs_audio_transcode => {
+                        "Browser-compatible stream (original video + AAC audio)"
+                    }
+                    Some(p) if p.needs_video_transcode => {
+                        "Browser-compatible stream (H.264 / AAC)"
+                    }
+                    _ => "Browser-compatible MP4 remux",
+                }
+            } else {
+                "Direct lossless stream"
+            };
+            (can_ff, use_c, note)
+        }
+        None => (false, false, "Direct lossless stream"),
+    };
+
     let _ = state.db.record_share_view(&token);
     Html(render_watch_page(
         &stored.link,
         &subtitles,
         &format_expires_in(stored.link.expires_at_ms),
+        use_compat,
+        compat_available,
+        stream_note,
     ))
     .into_response()
+}
+
+struct ChildKillOnDrop(Option<std::process::Child>);
+impl Drop for ChildKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+struct ChannelByteStream(tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>);
+impl futures_stream_compat::Stream for ChannelByteStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+async fn share_compat_handler(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let stored = match validate_active_share(&state, &token) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !share_pin_authorized(&stored, &headers) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "SHARE_PIN_REQUIRED",
+            "Enter the share PIN before accessing this media.",
+            None,
+        );
+    }
+    let id = state.db.get_identity(state.port);
+    let Some((item, folder_root)) = state.db.resolve_local_item(&id.device_id, &stored.link.item_id).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "Media item not found.", None);
+    };
+    let Some(full_path) = safe_resolve_path(&folder_root, &item.relative_path).filter(|p| p.is_file()) else {
+        return error_response(StatusCode::NOT_FOUND, "ITEM_NOT_FOUND", "File missing on disk.", None);
+    };
+    let probe = {
+        let p_clone = full_path.clone();
+        tokio::task::spawn_blocking(move || probe_media(&p_clone))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let ext = full_path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+                classify_media_probe(ext, Some("h264"), Some("yuv420p"), Some("pcm_s24le"))
+            })
+    };
+
+    let mut cmd = build_compat_ffmpeg_cmd(&full_path, &probe);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "FFMPEG_UNAVAILABLE",
+                &format!("Could not start ffmpeg for browser compatibility stream: {err}"),
+                Some("Install ffmpeg and ensure it is in PATH."),
+            );
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FFMPEG_ERROR",
+            "Could not capture ffmpeg output stream.",
+            None,
+        );
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let _guard = ChildKillOnDrop(Some(child));
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(Ok(axum::body::Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(ChannelByteStream(rx)));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn share_unlock_handler(
@@ -1013,6 +1174,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/s/:token", get(share_page_handler))
         .route("/s/:token/unlock", post(share_unlock_handler))
         .route("/s/:token/stream", get(share_stream_handler))
+        .route("/s/:token/compat", get(share_compat_handler))
         .route("/s/:token/download", get(share_download_handler))
         .route("/s/:token/sub/:sub_id", get(share_subtitle_handler))
         .layer(cors)

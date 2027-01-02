@@ -395,11 +395,33 @@ button:hover{{opacity:.92}}
     )
 }
 
-pub fn render_watch_page(link: &ShareLink, subtitles: &[(String, String)], expires_label: &str) -> String {
+pub fn render_watch_page(
+    link: &ShareLink,
+    subtitles: &[(String, String)],
+    expires_label: &str,
+    use_compat: bool,
+    compat_available: bool,
+    stream_note: &str,
+) -> String {
     let t = html_escape(&link.title);
     let tok = html_escape(&link.token);
     let size = format_bytes_human(link.size_bytes);
     let exp = html_escape(expires_label);
+    let note = html_escape(stream_note);
+    let video_src = if use_compat {
+        format!("/s/{tok}/compat")
+    } else {
+        format!("/s/{tok}/stream")
+    };
+    let toggle_btn = if compat_available {
+        if use_compat {
+            format!(r#"<a class="pill link" href="/s/{tok}?mode=orig">Try Original</a>"#)
+        } else {
+            format!(r#"<a class="pill link" href="/s/{tok}?mode=compat">Compat Mode</a>"#)
+        }
+    } else {
+        String::new()
+    };
     let controls_list = if link.allow_download {
         ""
     } else {
@@ -420,15 +442,21 @@ pub fn render_watch_page(link: &ShareLink, subtitles: &[(String, String)], expir
     } else {
         r#"<span class="pill">Watch only</span>"#.to_string()
     };
+    let fallback_link = if compat_available && !use_compat {
+        format!(r#" <a href="/s/{tok}?mode=compat" style="color:#e6edf3;text-decoration:underline">Switch to Compatible Stream</a>"#)
+    } else {
+        String::new()
+    };
 
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{t} — Muxy</title>
 <style>
 body{{margin:0;min-height:100vh;background:#0d1014;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;flex-direction:column}}
-header{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 24px;border-bottom:1px solid rgba(255,255,255,.06);background:#0a0d11}}
+header{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 24px;border-bottom:1px solid rgba(255,255,255,.06);background:#0a0d11;flex-wrap:wrap}}
 .brand{{font-weight:800;font-size:17px;letter-spacing:-.02em}}
 .meta{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
-.pill{{font-size:12px;color:#8d98a5;background:#1f2731;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.08)}}
+.pill{{font-size:12px;color:#8d98a5;background:#1f2731;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.08);text-decoration:none}}
+.pill.link:hover{{color:#e6edf3;border-color:rgba(255,255,255,.24)}}
 .btn{{font-size:13px;font-weight:600;color:#0d1014;background:#e6edf3;padding:7px 16px;border-radius:999px;text-decoration:none}}
 .btn:hover{{opacity:.92}}
 main{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;gap:16px}}
@@ -437,13 +465,166 @@ video{{width:100%;max-height:74vh;display:block;background:#000}}
 .info{{width:100%;max-width:1120px;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px}}
 h1{{margin:0;font-size:20px;font-weight:700}}
 .sub{{color:#8d98a5;font-size:13px}}
+.err{{display:none;width:100%;max-width:1120px;box-sizing:border-box;padding:12px 16px;border-radius:12px;background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.3);color:#fca5a5;font-size:13px}}
 </style></head><body>
-<header><div class="brand">muxy</div><div class="meta"><span class="pill">Expires {exp}</span>{dl_button}</div></header>
+<header><div class="brand">muxy</div><div class="meta">{toggle_btn}<span class="pill">Expires {exp}</span>{dl_button}</div></header>
 <main>
-<div class="player-wrap"><video controls playsinline preload="metadata"{controls_list} src="/s/{tok}/stream">{tracks_html}</video></div>
-<div class="info"><h1>{t}</h1><span class="sub">{size} · Direct lossless stream</span></div>
-</main></body></html>"#
+<div class="player-wrap"><video id="mxv" controls playsinline preload="metadata"{controls_list} src="{video_src}">{tracks_html}</video></div>
+<div id="mxerr" class="err">Your browser could not play this stream directly.{fallback_link}</div>
+<div class="info"><h1>{t}</h1><span class="sub">{size} · {note}</span></div>
+</main>
+<script>
+(function(){{
+  var v=document.getElementById('mxv'), e=document.getElementById('mxerr');
+  if(!v||!e) return;
+  v.addEventListener('error', function(){{ e.style.display='block'; }});
+}})();
+</script></body></html>"#
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaProbe {
+    pub video_codec: Option<String>,
+    pub pix_fmt: Option<String>,
+    pub audio_codec: Option<String>,
+    pub has_audio: bool,
+    pub needs_video_transcode: bool,
+    pub needs_audio_transcode: bool,
+    pub needs_remux: bool,
+}
+
+pub fn classify_media_probe(
+    ext: &str,
+    video_codec: Option<&str>,
+    pix_fmt: Option<&str>,
+    audio_codec: Option<&str>,
+) -> MediaProbe {
+    let ext_lc = ext.trim().trim_start_matches('.').to_lowercase();
+    let vc = video_codec.map(|s| s.to_lowercase());
+    let pf = pix_fmt.map(|s| s.to_lowercase());
+    let ac = audio_codec.map(|s| s.to_lowercase());
+    let has_audio = ac.is_some();
+
+    let browser_video_ok = matches!(vc.as_deref(), Some("h264") | Some("vp8") | Some("vp9") | Some("av1"))
+        && matches!(pf.as_deref(), None | Some("yuv420p") | Some("yuvj420p"));
+    let needs_video_transcode = vc.is_some() && !browser_video_ok;
+
+    // Browsers reliably decode AAC / MP3 / Opus / Vorbis (not PCM/LPCM, AC-3, E-AC-3, DTS, TrueHD)
+    let browser_audio_ok = !has_audio
+        || matches!(ac.as_deref(), Some("aac") | Some("mp3") | Some("opus") | Some("vorbis"));
+    let needs_audio_transcode = has_audio && !browser_audio_ok;
+
+    let browser_container_ok = matches!(ext_lc.as_str(), "mp4" | "m4v" | "webm");
+    let needs_remux = !browser_container_ok || needs_video_transcode || needs_audio_transcode;
+
+    MediaProbe {
+        video_codec: vc,
+        pix_fmt: pf,
+        audio_codec: ac,
+        has_audio,
+        needs_video_transcode,
+        needs_audio_transcode,
+        needs_remux,
+    }
+}
+
+pub fn ffmpeg_available() -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn probe_media(path: &std::path::Path) -> Option<MediaProbe> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,codec_name,pix_fmt",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let streams = val.get("streams")?.as_array()?;
+    let mut vc: Option<&str> = None;
+    let mut pf: Option<&str> = None;
+    let mut ac: Option<&str> = None;
+    for s in streams {
+        match s.get("codec_type").and_then(|x| x.as_str()) {
+            Some("video") if vc.is_none() => {
+                vc = s.get("codec_name").and_then(|x| x.as_str());
+                pf = s.get("pix_fmt").and_then(|x| x.as_str());
+            }
+            Some("audio") if ac.is_none() => {
+                ac = s.get("codec_name").and_then(|x| x.as_str());
+            }
+            _ => {}
+        }
+    }
+    Some(classify_media_probe(ext, vc, pf, ac))
+}
+
+pub fn build_compat_ffmpeg_cmd(path: &std::path::Path, probe: &MediaProbe) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]);
+
+    if probe.needs_video_transcode {
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+    } else {
+        cmd.args(["-c:v", "copy"]);
+    }
+
+    if probe.has_audio {
+        if probe.needs_audio_transcode {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
+        } else {
+            cmd.args(["-c:a", "copy"]);
+        }
+    }
+
+    cmd.args([
+        "-max_muxing_queue_size",
+        "1024",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(test)]
@@ -482,14 +663,39 @@ mod tests {
             view_count: 0,
             last_accessed_ms: None,
         };
-        let html_ro = render_watch_page(&link, &[], "in 1h");
+        let html_ro = render_watch_page(&link, &[], "in 1h", false, true, "Direct lossless stream");
         assert!(html_ro.contains("Test &lt;Movie&gt;"));
         assert!(html_ro.contains("nodownload"));
+        assert!(html_ro.contains("/s/tok123/stream"));
         assert!(!html_ro.contains("/s/tok123/download"));
+
+        let html_compat = render_watch_page(&link, &[], "in 1h", true, true, "Compatible stream (AAC audio)");
+        assert!(html_compat.contains("/s/tok123/compat"));
 
         let mut link_dl = link.clone();
         link_dl.allow_download = true;
-        let html_dl = render_watch_page(&link_dl, &[], "in 1h");
+        let html_dl = render_watch_page(&link_dl, &[], "in 1h", false, false, "Direct lossless stream");
         assert!(html_dl.contains("/s/tok123/download"));
+    }
+
+    #[test]
+    fn classifies_browser_compat_codecs_accurately() {
+        // MOV with H.264 + 24-bit PCM -> lossless video copy + AAC audio transcode
+        let mov = classify_media_probe("mov", Some("h264"), Some("yuv420p"), Some("pcm_s24le"));
+        assert!(mov.needs_remux);
+        assert!(!mov.needs_video_transcode);
+        assert!(mov.needs_audio_transcode);
+
+        // MKV with HEVC 10-bit + Opus -> video H.264 transcode + audio copy
+        let mkv = classify_media_probe("mkv", Some("hevc"), Some("yuv420p10le"), Some("opus"));
+        assert!(mkv.needs_remux);
+        assert!(mkv.needs_video_transcode);
+        assert!(!mkv.needs_audio_transcode);
+
+        // MP4 with H.264 + AAC -> direct lossless play
+        let mp4 = classify_media_probe("mp4", Some("h264"), Some("yuv420p"), Some("aac"));
+        assert!(!mp4.needs_remux);
+        assert!(!mp4.needs_video_transcode);
+        assert!(!mp4.needs_audio_transcode);
     }
 }
