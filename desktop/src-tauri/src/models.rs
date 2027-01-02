@@ -269,12 +269,34 @@ pub struct EnrichReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdvancedSettings {
+    pub download_dir: String,
+    /// 0 = Auto (2 on LAN, 4 on Tailscale/WAN); 1..=16 = manual override
+    pub transfer_streams: u32,
+    /// HTTP 206 streaming chunk hint in KiB (64..=4096, default 512)
+    pub stream_chunk_kib: u32,
+    /// Peer presence heartbeat interval in seconds (5..=60, default 10)
+    pub heartbeat_secs: u32,
+    /// mpv hardware decoding mode: "auto-safe" | "auto" | "no"
+    pub mpv_hwdec: String,
+    /// Optional space-separated extra CLI flags passed to mpv
+    pub mpv_extra_args: String,
+    /// Automatically play next episode when current ends
+    pub auto_play_next: bool,
+    /// Automatically run artwork & metadata fetch after folder scan
+    pub auto_enrich_on_scan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MuxySettings {
     pub device_name: String,
     pub download_dir: String,
+    pub default_download_dir: String,
     pub tmdb_configured: bool,
     pub tmdb_source: String,
     pub ffmpeg_available: bool,
+    pub advanced: AdvancedSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

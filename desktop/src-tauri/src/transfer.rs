@@ -319,7 +319,12 @@ impl TransferManager {
             .to_string();
 
         let job_id = format!("tx-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let concurrency = adaptive_concurrency(&base);
+        let adv = db.get_advanced_settings();
+        let concurrency = if adv.transfer_streams > 0 {
+            adv.transfer_streams.clamp(1, 16) as usize
+        } else {
+            adaptive_concurrency(&base)
+        };
         let stream_url = format!("{base}/api/v1/stream/{}", entry.item.id);
         let gid = self
             .aria2

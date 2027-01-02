@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -28,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,10 +46,40 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+private val EP_SE_RX = Regex("\\bS\\d{1,2}E(\\d{1,4})\\b", RegexOption.IGNORE_CASE)
+private val EP_WORD_RX = Regex("\\b(?:ep|episode)\\s*\\.?\\s*(\\d{1,4})\\b", RegexOption.IGNORE_CASE)
+private val EP_DASH_RX = Regex("\\s-\\s(\\d{1,4})(?:v\\d+)?(?:\\s|\\(|\\[|\\.|$)")
+private val EP_TITLE_RX = Regex("\\b(?:ep|episode)\\s*\\.?\\s*\\d{1,4}\\s*[-–:]\\s*(.+)$", RegexOption.IGNORE_CASE)
+
+internal fun normalizeAndroidShowKey(raw: String): String {
+    var s = raw.lowercase()
+    s = s.replace(Regex("\\s*-\\s*(?:ep|episode)\\s*\\.?\\s*\\d+.*$"), "")
+    s = s.replace(Regex("\\s*s\\d{1,2}(?:e\\d{1,4})?.*$"), "")
+    s = s.replace(Regex("\\s*-\\s*\\d{1,4}.*$"), "")
+    s = s.replace(Regex("[._\\-:!?'\",()\\[\\]]+"), " ")
+    return s.replace(Regex("\\s+"), " ").trim()
+}
+
+internal fun extractAndroidEpisodeNumber(entry: CatalogEntry, fallbackIndex: Int? = null): Int? {
+    entry.item.episode?.let { if (it >= 0) return it }
+    val file = entry.item.relativePath.substringAfterLast('/').substringAfterLast('\\')
+    EP_SE_RX.find(file)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    EP_WORD_RX.find(file)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    EP_DASH_RX.find(file)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    EP_WORD_RX.find(entry.item.title)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    return fallbackIndex?.plus(1)
+}
+
+internal fun extractAndroidEpisodeTitle(entry: CatalogEntry, fallbackNum: Int?): String {
+    val file = entry.item.relativePath.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+    EP_TITLE_RX.find(file)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    EP_TITLE_RX.find(entry.item.title)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    return if (fallbackNum != null) "Episode $fallbackNum" else entry.item.title
+}
+
 /**
- * Full-bleed native Android Detail screen (inspired by reference screens 2 & 3).
- * Shows hero artwork fading into the theme, prominent Play Now pill, download button,
- * metadata row, and episode number pills + cards when multiple episodes exist.
+ * Full-bleed native Android Detail screen (inspired by reference #9 & mobile detail mockups).
+ * Fixed episode number pills (no "•" dots!), range tabs for long shows, instant switching.
  */
 @Composable
 fun MuxyDetailScreen(
@@ -59,10 +92,32 @@ fun MuxyDetailScreen(
     val p = LocalMuxyPalette.current
     var activeEntry by remember(entry.item.id) { mutableStateOf(entry) }
     var activeTab by remember { mutableStateOf(if (relatedEpisodes.size > 1) "Episodes" else "Details") }
+    var expandBio by remember { mutableStateOf(false) }
+    val pageSize = 20
+    var selectedRange by remember(entry.item.id) {
+        val idx = relatedEpisodes.indexOfFirst { it.item.id == entry.item.id }.coerceAtLeast(0)
+        mutableIntStateOf(idx / pageSize)
+    }
+
     val heroArt = activeEntry.item.backdropUrl ?: activeEntry.item.posterUrl ?: activeEntry.item.thumbnailUrl
     val resumeReady = activeEntry.progress != null &&
         !activeEntry.progress!!.watched &&
         activeEntry.progress!!.positionMs > 5000L
+    val totalPages = ((relatedEpisodes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+    val safePage = selectedRange.coerceIn(0, totalPages - 1)
+    val pageStart = safePage * pageSize
+    val visibleEpisodes = relatedEpisodes.subList(
+        pageStart,
+        (pageStart + pageSize).coerceAtMost(relatedEpisodes.size)
+    )
+
+    val cleanShowTitle = remember(activeEntry.item.title, relatedEpisodes.size) {
+        if (relatedEpisodes.size > 1) {
+            activeEntry.item.title.substringBefore(" - Episode").substringBefore(" - Ep").trim()
+        } else {
+            activeEntry.item.title
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -80,12 +135,12 @@ fun MuxyDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(410.dp)
+                        .height(380.dp)
                 ) {
                     if (!heroArt.isNullOrBlank()) {
                         MuxyArtworkImage(
                             url = heroArt,
-                            contentDescription = activeEntry.item.title,
+                            contentDescription = cleanShowTitle,
                             modifier = if (activeEntry.online) Modifier.fillMaxSize()
                             else Modifier.fillMaxSize().alpha(0.45f).blur(10.dp)
                         )
@@ -97,7 +152,6 @@ fun MuxyDetailScreen(
                         )
                     }
 
-                    // Bottom cinematic gradient fade
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -111,7 +165,6 @@ fun MuxyDetailScreen(
                             )
                     )
 
-                    // Floating top bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -161,7 +214,6 @@ fun MuxyDetailScreen(
                         }
                     }
 
-                    // Title & compact metadata anchored cleanly over fade
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -170,9 +222,9 @@ fun MuxyDetailScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = activeEntry.item.title,
+                            text = cleanShowTitle,
                             color = p.text,
-                            fontSize = 26.sp,
+                            fontSize = 25.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
@@ -204,12 +256,8 @@ fun MuxyDetailScreen(
                                     )
                                 }
                             }
-                            if (activeEntry.item.genres.isNotEmpty()) {
-                                Text(
-                                    activeEntry.item.genres.first(),
-                                    color = p.muted,
-                                    fontSize = 12.sp
-                                )
+                            if (relatedEpisodes.size > 1) {
+                                Text("${relatedEpisodes.size} eps", color = p.muted, fontSize = 12.sp)
                             }
                             Text(
                                 MuxyTitleCleaner.formatBytes(activeEntry.item.sizeBytes),
@@ -221,7 +269,7 @@ fun MuxyDetailScreen(
                 }
             }
 
-            // Overview + Prominent Play Now CTA (Reference Screen 2)
+            // Overview + Prominent Play Now CTA
             item {
                 Column(
                     modifier = Modifier
@@ -230,14 +278,25 @@ fun MuxyDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     activeEntry.item.overview?.takeIf { it.isNotBlank() }?.let { ov ->
-                        Text(
-                            text = ov,
-                            color = p.muted,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = ov,
+                                color = p.muted,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                maxLines = if (expandBio) 12 else 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (ov.length > 160) {
+                                Text(
+                                    text = if (expandBio) "Show less" else "Show more",
+                                    color = p.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { expandBio = !expandBio }
+                                )
+                            }
+                        }
                     }
 
                     Row(
@@ -265,11 +324,15 @@ fun MuxyDetailScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
+                            val epLabel = if (relatedEpisodes.size > 1) {
+                                val n = extractAndroidEpisodeNumber(activeEntry)
+                                if (n != null) " Ep $n" else ""
+                            } else ""
                             Text(
                                 text = when {
                                     !activeEntry.online -> "Device Offline"
-                                    resumeReady -> "Resume ${MuxyStreamHelpers.formatDuration(activeEntry.progress!!.positionMs)}"
-                                    else -> "Play Now"
+                                    resumeReady -> "Resume$epLabel · ${MuxyStreamHelpers.formatDuration(activeEntry.progress!!.positionMs)}"
+                                    else -> "Play Now$epLabel"
                                 },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold
@@ -296,7 +359,7 @@ fun MuxyDetailScreen(
                         }
                     }
 
-                    // Pill Tabs (Reference Screen 2)
+                    // Pill Tabs
                     val tabs = buildList {
                         if (relatedEpisodes.size > 1) add("Episodes")
                         add("Details")
@@ -321,50 +384,96 @@ fun MuxyDetailScreen(
             }
 
             if (activeTab == "Episodes" && relatedEpisodes.size > 1) {
-                // Numbered Episode Pills (Reference Screen 3!)
                 item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(relatedEpisodes, key = { it.item.id }) { ep ->
-                            val isCur = ep.item.id == activeEntry.item.id
-                            val num = ep.item.episode?.let { "%02d".format(it) } ?: "•"
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 48.dp, height = 42.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isCur) p.accent else p.surface)
-                                    .clickable { activeEntry = ep },
-                                contentAlignment = Alignment.Center
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (totalPages > 1) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = num,
-                                    color = if (isCur) p.accentInk else p.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                items(totalPages) { page ->
+                                    val start = page * pageSize + 1
+                                    val end = ((page + 1) * pageSize).coerceAtMost(relatedEpisodes.size)
+                                    val sel = page == safePage
+                                    Text(
+                                        text = "$start–$end",
+                                        color = if (sel) p.accentInk else p.muted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (sel) p.accent else p.surface)
+                                            .clickable { selectedRange = page }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
                             }
                         }
+
+                        // Crisp Numbered Episode Pills (Fixed: NEVER shows "•" dots!)
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            itemsIndexed(visibleEpisodes, key = { _, ep -> ep.item.id }) { localIdx, ep ->
+                                val isCur = ep.item.id == activeEntry.item.id
+                                val epNum = extractAndroidEpisodeNumber(ep, pageStart + localIdx) ?: (pageStart + localIdx + 1)
+                                val label = "%02d".format(epNum)
+                                Box(
+                                    modifier = Modifier
+                                        .height(40.dp)
+                                        .widthIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isCur) p.accent else p.surface)
+                                        .border(
+                                            width = if (isCur) 0.dp else 1.dp,
+                                            color = if (isCur) Color.Transparent else Color.White.copy(alpha = 0.08f),
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { activeEntry = ep }
+                                        .padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (isCur) p.accentInk else p.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        softWrap = false,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Episodes",
+                            color = p.text,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                        )
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text(
-                        text = "Episodes",
-                        color = p.text,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                    )
                 }
 
-                items(relatedEpisodes, key = { "card-${it.item.id}" }) { ep ->
+                itemsIndexed(visibleEpisodes, key = { _, ep -> "card-${ep.item.id}" }) { localIdx, ep ->
+                    val epNum = extractAndroidEpisodeNumber(ep, pageStart + localIdx)
+                    val epTitle = extractAndroidEpisodeTitle(ep, epNum)
                     val thumb = ep.item.thumbnailUrl ?: ep.item.backdropUrl ?: ep.item.posterUrl
+                    val prog = ep.progress
+                    val isCur = ep.item.id == activeEntry.item.id
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 6.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(if (ep.item.id == activeEntry.item.id) p.card else p.surface)
+                            .padding(horizontal = 20.dp, vertical = 5.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (isCur) p.card else p.surface)
+                            .border(
+                                width = if (isCur) 1.dp else 0.dp,
+                                color = if (isCur) p.accent.copy(alpha = 0.5f) else Color.Transparent,
+                                shape = RoundedCornerShape(16.dp)
+                            )
                             .clickable {
                                 activeEntry = ep
                                 if (ep.online) onPlay(ep)
@@ -375,39 +484,80 @@ fun MuxyDetailScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(width = 112.dp, height = 68.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(width = 112.dp, height = 66.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(p.bg),
                             contentAlignment = Alignment.Center
                         ) {
                             if (!thumb.isNullOrBlank()) {
                                 MuxyArtworkImage(
                                     url = thumb,
-                                    contentDescription = ep.item.title,
+                                    contentDescription = epTitle,
                                     modifier = if (ep.online) Modifier.fillMaxSize()
                                     else Modifier.fillMaxSize().alpha(0.4f).blur(5.dp)
                                 )
                             }
                             Box(
                                 modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.85f)),
-                                contentAlignment = Alignment.Center
+                                    .align(Alignment.TopStart)
+                                    .padding(5.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color.Black.copy(alpha = 0.78f))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
                             ) {
-                                Icon(
-                                    imageVector = MuxyIcons.Play,
-                                    contentDescription = null,
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(14.dp)
+                                Text(
+                                    text = "EP ${epNum ?: "?"}",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
+                            }
+                            if (prog != null && prog.watched) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(p.online),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(MuxyIcons.Check, contentDescription = "Watched", tint = p.bg, modifier = Modifier.size(10.dp))
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.85f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = MuxyIcons.Play,
+                                        contentDescription = null,
+                                        tint = Color.Black,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
+                            if (prog != null && !prog.watched && prog.durationMs > 0L && prog.positionMs > 5000L) {
+                                val frac = (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .background(Color.Black.copy(alpha = 0.6f))
+                                ) {
+                                    Box(modifier = Modifier.fillMaxWidth(frac).height(3.dp).background(p.accent))
+                                }
                             }
                         }
 
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = ep.item.title,
-                                color = p.text,
+                                text = epTitle,
+                                color = if (isCur) p.accent else p.text,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -440,7 +590,6 @@ fun MuxyDetailScreen(
                     }
                 }
             } else {
-                // Clean technical details card
                 item {
                     Column(
                         modifier = Modifier

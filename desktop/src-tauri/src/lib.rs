@@ -137,11 +137,13 @@ async fn scan_folders(core: State<'_, ManagedCore>) -> Result<ScanReport, String
         .map_err(|e| e.to_string())??;
 
     // Kick off non-blocking metadata enrichment & personal video thumbnailing after scan
-    let bg_db = core.db.clone();
-    let bg_data_dir = core.app_data_dir.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = metadata::enrich_local_library(&bg_db, &bg_data_dir, port, false).await;
-    });
+    if core.db.get_advanced_settings().auto_enrich_on_scan {
+        let bg_db = core.db.clone();
+        let bg_data_dir = core.app_data_dir.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = metadata::enrich_local_library(&bg_db, &bg_data_dir, port, false).await;
+        });
+    }
     Ok(report)
 }
 
@@ -170,10 +172,59 @@ fn get_settings(core: State<'_, ManagedCore>) -> Result<MuxySettings, String> {
     Ok(MuxySettings {
         device_name: id.device_name,
         download_dir: id.download_dir,
+        default_download_dir: db::default_download_dir(),
         tmdb_configured: resolved,
         tmdb_source: tmdb_source.into(),
         ffmpeg_available: metadata::find_ffmpeg().is_some(),
+        advanced: core.db.get_advanced_settings(),
     })
+}
+
+#[tauri::command]
+fn set_download_dir(core: State<'_, ManagedCore>, path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Download directory cannot be empty.".into());
+    }
+    std::fs::create_dir_all(trimmed)
+        .map_err(|e| format!("Could not create download directory: {e}"))?;
+    core.db
+        .set_meta("download_dir", trimmed)
+        .map_err(|e| e.to_string())?;
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn reset_download_dir(core: State<'_, ManagedCore>) -> Result<String, String> {
+    let def = db::default_download_dir();
+    let _ = std::fs::create_dir_all(&def);
+    core.db
+        .set_meta("download_dir", &def)
+        .map_err(|e| e.to_string())?;
+    Ok(def)
+}
+
+#[tauri::command]
+fn save_advanced_settings(
+    core: State<'_, ManagedCore>,
+    settings: models::AdvancedSettings,
+) -> Result<models::AdvancedSettings, String> {
+    if !settings.download_dir.trim().is_empty() {
+        std::fs::create_dir_all(settings.download_dir.trim())
+            .map_err(|e| format!("Invalid download directory: {e}"))?;
+    }
+    core.db
+        .save_advanced_settings(&settings)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reset_advanced_settings(
+    core: State<'_, ManagedCore>,
+) -> Result<models::AdvancedSettings, String> {
+    core.db
+        .reset_advanced_settings()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -383,8 +434,10 @@ async fn get_playback_source(
         .find(|e| e.item.id == item_id && e.device_id == device_id)
         .ok_or_else(|| "ITEM_NOT_FOUND: Item not found in peer catalog.".to_string())?;
 
+    // Short timeout so playback opens instantaneously without stalling on slow peers
     let subtitles: Vec<SubtitleTrack> = match net::http_client()
         .get(format!("{base}/api/v1/subtitles/{item_id}?token={}", peer.auth_token))
+        .timeout(std::time::Duration::from_millis(800))
         .send()
         .await
     {
@@ -698,6 +751,10 @@ pub fn run() {
             cancel_transfer,
             remove_transfer,
             get_settings,
+            set_download_dir,
+            reset_download_dir,
+            save_advanced_settings,
+            reset_advanced_settings,
             set_tmdb_api_key,
             enrich_metadata,
             search_metadata_matches,

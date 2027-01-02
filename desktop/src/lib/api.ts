@@ -1,4 +1,5 @@
 import type {
+  AdvancedSettings,
   CatalogEntry,
   DeviceInfo,
   EnrichReport,
@@ -14,6 +15,7 @@ import type {
   ShareProvider,
   ShareProviderInfo,
   SharedFolder,
+  ShowGroup,
   TransferJob,
   WatchProgress,
 } from "../types/muxy";
@@ -86,6 +88,11 @@ export const muxyApi = {
   cancelTransfer: (jobId: string) => call<void>("cancel_transfer", { jobId }),
   removeTransfer: (jobId: string) => call<void>("remove_transfer", { jobId }),
   getSettings: () => call<MuxySettings>("get_settings"),
+  setDownloadDir: (path: string) => call<string>("set_download_dir", { path }),
+  resetDownloadDir: () => call<string>("reset_download_dir"),
+  saveAdvancedSettings: (settings: AdvancedSettings) =>
+    call<AdvancedSettings>("save_advanced_settings", { settings }),
+  resetAdvancedSettings: () => call<AdvancedSettings>("reset_advanced_settings"),
   setTmdbApiKey: (apiKey: string) =>
     call<void>("set_tmdb_api_key", { apiKey }),
   enrichMetadata: (force?: boolean) =>
@@ -197,4 +204,97 @@ export function formatEta(seconds: number | null): string {
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+export function normalizeGroupKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[._\-:!?'",()\[\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extractEpisodeNumber(entry: CatalogEntry, fallbackIndex?: number): number | null {
+  if (entry.episode != null && entry.episode >= 0) return entry.episode;
+  const file = entry.relativePath.split(/[\\/]/).pop() ?? entry.title;
+  const se = file.match(/\bS\d{1,2}E(\d{1,4})\b/i);
+  if (se) return Number(se[1]);
+  const ep = file.match(/\b(?:ep|episode)\s*\.?\s*(\d{1,4})\b/i);
+  if (ep) return Number(ep[1]);
+  const dash = file.match(/\s-\s(\d{1,4})(?:v\d+)?(?:\s|\(|\[|\.)/);
+  if (dash) return Number(dash[1]);
+  return fallbackIndex != null ? fallbackIndex + 1 : null;
+}
+
+export function extractEpisodeTitle(entry: CatalogEntry): string {
+  const file = (entry.relativePath.split(/[\\/]/).pop() ?? "").replace(/\.[^.]+$/, "");
+  const epMatch = file.match(/\b(?:ep|episode)\s*\.?\s*\d{1,4}\s*[-–:]\s*(.+)$/i);
+  if (epMatch && epMatch[1].trim().length > 0) {
+    return epMatch[1]
+      .replace(/\[[^\]]*\]|\([^)]*\)/g, "")
+      .replace(/\b(1080p|2160p|720p|bluray|web-dl|x265|hevc|dual-audio).*$/i, "")
+      .trim();
+  }
+  const num = extractEpisodeNumber(entry);
+  if (num != null) return `Episode ${num}`;
+  return entry.title;
+}
+
+export function groupCatalogIntoShows(entries: CatalogEntry[]): ShowGroup[] {
+  const map = new Map<string, CatalogEntry[]>();
+  for (const e of entries) {
+    const isPersonal = e.category === "personal";
+    const key = isPersonal
+      ? `item::${e.id}`
+      : `${e.category}::${normalizeGroupKey(e.title)}`;
+    const bucket = map.get(key);
+    if (bucket) bucket.push(e);
+    else map.set(key, [e]);
+  }
+
+  const groups: ShowGroup[] = [];
+  for (const [key, list] of map.entries()) {
+    const sorted = [...list].sort((a, b) => {
+      const sa = a.season ?? 0;
+      const sb = b.season ?? 0;
+      if (sa !== sb) return sa - sb;
+      const ea = extractEpisodeNumber(a) ?? 9999;
+      const eb = extractEpisodeNumber(b) ?? 9999;
+      if (ea !== eb) return ea - eb;
+      return a.relativePath.localeCompare(b.relativePath);
+    });
+
+    const lead =
+      sorted.find((e) => e.online && (e.posterUrl || e.backdropUrl)) ??
+      sorted.find((e) => e.posterUrl || e.backdropUrl) ??
+      sorted.find((e) => e.online) ??
+      sorted[0];
+
+    const nextEpisode =
+      sorted.find(
+        (e) =>
+          e.online &&
+          e.progress &&
+          !e.progress.watched &&
+          e.progress.positionMs > 5000,
+      ) ??
+      sorted.find((e) => e.online && (!e.progress || !e.progress.watched)) ??
+      lead;
+
+    const seasons = [...new Set(sorted.map((e) => e.season ?? 1))].sort((a, b) => a - b);
+
+    groups.push({
+      key,
+      title: lead.title,
+      category: lead.category,
+      lead,
+      nextEpisode,
+      episodes: sorted,
+      seasons,
+      online: sorted.some((e) => e.online),
+      episodeCount: sorted.length,
+    });
+  }
+
+  return groups;
 }

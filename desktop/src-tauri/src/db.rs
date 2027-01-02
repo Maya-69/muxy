@@ -1320,6 +1320,107 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_item_category(
+        &self,
+        item_id: &str,
+        category: FolderCategory,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE items SET category = ?1 WHERE id = ?2",
+            params![category.as_str(), item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_advanced_settings(&self) -> crate::models::AdvancedSettings {
+        let def_dl = default_download_dir();
+        let download_dir = self
+            .get_meta("download_dir")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(def_dl);
+        let transfer_streams = self
+            .get_meta("adv_transfer_streams")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(16);
+        let stream_chunk_kib = self
+            .get_meta("adv_stream_chunk_kib")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(512)
+            .clamp(64, 4096);
+        let heartbeat_secs = self
+            .get_meta("adv_heartbeat_secs")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(10)
+            .clamp(5, 60);
+        let mpv_hwdec = self
+            .get_meta("adv_mpv_hwdec")
+            .filter(|s| matches!(s.as_str(), "auto-safe" | "auto" | "no"))
+            .unwrap_or_else(|| "auto-safe".into());
+        let mpv_extra_args = self.get_meta("adv_mpv_extra_args").unwrap_or_default();
+        let auto_play_next = self
+            .get_meta("adv_auto_play_next")
+            .map(|s| s != "false")
+            .unwrap_or(true);
+        let auto_enrich_on_scan = self
+            .get_meta("adv_auto_enrich_on_scan")
+            .map(|s| s != "false")
+            .unwrap_or(true);
+
+        crate::models::AdvancedSettings {
+            download_dir,
+            transfer_streams,
+            stream_chunk_kib,
+            heartbeat_secs,
+            mpv_hwdec,
+            mpv_extra_args,
+            auto_play_next,
+            auto_enrich_on_scan,
+        }
+    }
+
+    pub fn save_advanced_settings(
+        &self,
+        adv: &crate::models::AdvancedSettings,
+    ) -> rusqlite::Result<crate::models::AdvancedSettings> {
+        let dl = if adv.download_dir.trim().is_empty() {
+            default_download_dir()
+        } else {
+            adv.download_dir.trim().to_string()
+        };
+        let hw = match adv.mpv_hwdec.as_str() {
+            "auto" | "no" | "auto-safe" => adv.mpv_hwdec.as_str(),
+            _ => "auto-safe",
+        };
+        self.set_meta("download_dir", &dl)?;
+        self.set_meta("adv_transfer_streams", &adv.transfer_streams.min(16).to_string())?;
+        self.set_meta("adv_stream_chunk_kib", &adv.stream_chunk_kib.clamp(64, 4096).to_string())?;
+        self.set_meta("adv_heartbeat_secs", &adv.heartbeat_secs.clamp(5, 60).to_string())?;
+        self.set_meta("adv_mpv_hwdec", hw)?;
+        self.set_meta("adv_mpv_extra_args", adv.mpv_extra_args.trim())?;
+        self.set_meta("adv_auto_play_next", if adv.auto_play_next { "true" } else { "false" })?;
+        self.set_meta(
+            "adv_auto_enrich_on_scan",
+            if adv.auto_enrich_on_scan { "true" } else { "false" },
+        )?;
+        Ok(self.get_advanced_settings())
+    }
+
+    pub fn reset_advanced_settings(&self) -> rusqlite::Result<crate::models::AdvancedSettings> {
+        let defaults = crate::models::AdvancedSettings {
+            download_dir: default_download_dir(),
+            transfer_streams: 0,
+            stream_chunk_kib: 512,
+            heartbeat_secs: 10,
+            mpv_hwdec: "auto-safe".into(),
+            mpv_extra_args: String::new(),
+            auto_play_next: true,
+            auto_enrich_on_scan: true,
+        };
+        self.save_advanced_settings(&defaults)
+    }
+
     pub fn upsert_media_metadata(&self, m: &MediaMetadata) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         let genres_json = serde_json::to_string(&m.genres).unwrap_or_else(|_| "[]".into());

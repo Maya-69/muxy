@@ -16,10 +16,13 @@ import java.net.URLEncoder
 object MuxyMetadataEnricher {
 
     private val NOISE_REGEX = Regex(
-        "\\b(480p|720p|1080p|1440p|2160p|4k|bluray|bdrip|web-dl|webrip|hevc|x264|x265|h264|h265|opus|flac|aac|dual-audio|10bit|remux|proper|repack)\\b.*",
+        "\\b(480p|720p|1080p|1440p|2160p|4k|bluray|bdrip|web-dl|webrip|hevc|x264|x265|h264|h265|opus|flac|aac|ddp|dual-audio|multi-audio|10bit|8bit|remux|proper|repack|subbed|dubbed|bd-box)\\b.*",
         RegexOption.IGNORE_CASE
     )
     private val SE_REGEX = Regex("\\bS(\\d{1,2})E(\\d{1,3})\\b", RegexOption.IGNORE_CASE)
+    private val SEASON_ONLY_REGEX = Regex("\\b(?:S(\\d{1,2})|Season\\s+(\\d{1,2}))\\b", RegexOption.IGNORE_CASE)
+    private val EP_WORD_REGEX = Regex("\\b(?:ep|episode)\\s*\\.?\\s*(\\d{1,4})\\b", RegexOption.IGNORE_CASE)
+    private val DASH_EP_REGEX = Regex("\\s-\\s(\\d{1,4})(?:v\\d+)?(?:\\s|\\(|\\[|\\.|$)")
     private val YEAR_REGEX = Regex("\\b(19\\d{2}|20[0-3]\\d)\\b")
 
     fun cleanSearchTitle(fileName: String): String {
@@ -29,8 +32,9 @@ object MuxyMetadataEnricher {
         s = s.replace(Regex("\\([^)]*\\)"), " ")
         s = s.replace('.', ' ').replace('_', ' ')
         s = s.replace(SE_REGEX, "")
+        s = s.replace(SEASON_ONLY_REGEX, "")
         s = s.replace(NOISE_REGEX, "")
-        s = s.replace(Regex("\\s+-\\s+\\d+.*$"), "")
+        s = s.replace(Regex("\\s+-\\s*(?:ep|episode)?\\s*\\d+.*$", RegexOption.IGNORE_CASE), "")
         return s.replace(Regex("\\s+"), " ").trim().ifEmpty { MuxyTitleCleaner.clean(fileName) }
     }
 
@@ -124,19 +128,35 @@ object MuxyMetadataEnricher {
 
     fun enrichCatalog(context: Context, db: MuxyDb): Int {
         val tmdbKey = db.getMeta("tmdb_api_key")?.takeIf { it.isNotBlank() }
+        val anilistCache = HashMap<String, JSONObject?>()
         var updated = 0
         for (entry in db.mergedCatalog()) {
             val item = entry.item
             if (!item.posterUrl.isNullOrBlank() || !item.thumbnailUrl.isNullOrBlank()) continue
-            val query = cleanSearchTitle(item.relativePath.substringAfterLast('/'))
-            val seMatch = SE_REGEX.find(item.relativePath)
+            val fileName = item.relativePath.substringAfterLast('/')
+            val query = cleanSearchTitle(fileName)
+            val seMatch = SE_REGEX.find(fileName)
+            val seasonMatch = SEASON_ONLY_REGEX.find(fileName)
             val season = seMatch?.groupValues?.get(1)?.toIntOrNull()
+                ?: seasonMatch?.groupValues?.get(1)?.toIntOrNull()
+                ?: seasonMatch?.groupValues?.get(2)?.toIntOrNull()
             val episode = seMatch?.groupValues?.get(2)?.toIntOrNull()
-            val yearHint = YEAR_REGEX.find(item.relativePath)?.groupValues?.get(1)?.toIntOrNull()
+                ?: EP_WORD_REGEX.find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+                ?: DASH_EP_REGEX.find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+            val yearHint = YEAR_REGEX.find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+
+            val cacheKey = "${query.lowercase()}::${season ?: 0}"
+            fun cachedAniList(): JSONObject? {
+                if (anilistCache.containsKey(cacheKey)) return anilistCache[cacheKey]
+                val res = (if (season != null && season >= 2) queryAniList("$query Season $season") else null)
+                    ?: queryAniList(query)
+                anilistCache[cacheKey] = res
+                return res
+            }
 
             var matched = false
             if (item.category == FolderCategory.ANIME) {
-                queryAniList(query)?.let { m ->
+                cachedAniList()?.let { m ->
                     val genresArr = m.optJSONArray("genres")
                     val genres = if (genresArr != null) (0 until genresArr.length()).map { genresArr.getString(it) } else emptyList()
                     val cover = m.optJSONObject("coverImage")
@@ -189,7 +209,7 @@ object MuxyMetadataEnricher {
                     }
                 }
                 if (!matched) {
-                    queryAniList(query)?.let { m ->
+                    cachedAniList()?.let { m ->
                         val genresArr = m.optJSONArray("genres")
                         val genres = if (genresArr != null) (0 until genresArr.length()).map { genresArr.getString(it) } else emptyList()
                         val cover = m.optJSONObject("coverImage")

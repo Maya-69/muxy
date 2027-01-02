@@ -797,6 +797,97 @@ fun MuxySettingsScreen(
                     Text("Version: v${BuildConfig.VERSION_NAME}", color = p.muted, fontSize = 11.sp)
                 }
             }
+
+            // Advanced Settings (Warning + Save Path Subfolder + Reset to Defaults — Bugs #3 & #11)
+            item {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val prefs = remember { ctx.getSharedPreferences("muxy_advanced", android.content.Context.MODE_PRIVATE) }
+                var saveSubfolder by remember { mutableStateOf(prefs.getString("download_subfolder", "muxy") ?: "muxy") }
+                var maxStreams by remember { mutableStateOf(prefs.getInt("transfer_streams", 4).toString()) }
+                var autoPlayNext by remember { mutableStateOf(prefs.getBoolean("auto_play_next", true)) }
+                var advMsg by remember { mutableStateOf<String?>(null) }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(p.surface)
+                        .border(1.dp, Color(0x55F59E0B), RoundedCornerShape(22.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Advanced Options", color = Color(0xFFFCD34D), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Changing these settings may break transfers or playback. Use Reset to Defaults if anything goes wrong.",
+                        color = p.muted,
+                        fontSize = 11.sp
+                    )
+                    OutlinedTextField(
+                        value = saveSubfolder,
+                        onValueChange = { saveSubfolder = it },
+                        label = { Text("Downloads Subfolder (Downloads/<name>)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = maxStreams,
+                        onValueChange = { maxStreams = it.filter { ch -> ch.isDigit() }.take(2) },
+                        label = { Text("Parallel Transfer Streams (1–8)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Auto-play next episode", color = p.text, fontSize = 13.sp)
+                        Switch(
+                            checked = autoPlayNext,
+                            onCheckedChange = { autoPlayNext = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.accentInk, checkedTrackColor = p.accent)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                saveSubfolder = "muxy"
+                                maxStreams = "4"
+                                autoPlayNext = true
+                                prefs.edit().clear().apply()
+                                advMsg = "Reset to defaults."
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Reset Defaults", color = p.text, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                val streams = maxStreams.toIntOrNull()?.coerceIn(1, 8) ?: 4
+                                val cleanFolder = saveSubfolder.trim().replace(Regex("[/\\\\:*?\"<>|]"), "").ifEmpty { "muxy" }
+                                prefs.edit()
+                                    .putString("download_subfolder", cleanFolder)
+                                    .putInt("transfer_streams", streams)
+                                    .putBoolean("auto_play_next", autoPlayNext)
+                                    .apply()
+                                saveSubfolder = cleanFolder
+                                maxStreams = streams.toString()
+                                advMsg = "Saved (Downloads/$cleanFolder · ${streams}x streams)."
+                            },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    advMsg?.let { Text(it, color = p.online, fontSize = 11.sp) }
+                }
+            }
         }
     }
 }

@@ -180,24 +180,6 @@ export function HeroCarousel({
                 </span>
               </div>
 
-              {pool.length > 1 && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => go(-1)}
-                    className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-obsidian/50 text-ice backdrop-blur-md transition hover:bg-ice hover:text-obsidian"
-                    aria-label="Previous featured item"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </button>
-                  <button
-                    onClick={() => go(1)}
-                    className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-obsidian/50 text-ice backdrop-blur-md transition hover:bg-ice hover:text-obsidian"
-                    aria-label="Next featured item"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* Bottom bar: Play button + title (left) and action circles (right) */}
@@ -315,21 +297,39 @@ export function HeroCarousel({
         )}
       </div>
 
-      {/* Pagination dots */}
+      {/* Unified Pagination Dots + Scroll Arrows Row (Bug #1 fixed) */}
       {pool.length > 1 && (
-        <div className="mt-3 flex items-center justify-end gap-1.5 pr-1">
-          {pool.map((p, i) => (
+        <div className="mt-3 flex items-center justify-end gap-3 pr-1">
+          <div className="flex items-center gap-1.5">
+            {pool.map((p, i) => (
+              <button
+                key={p.id}
+                onClick={() => onIndexChange(i)}
+                aria-label={`Show ${p.title}`}
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  i === idx
+                    ? "w-6 bg-ice"
+                    : "w-1.5 bg-white/25 hover:bg-white/50"
+                }`}
+              />
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
             <button
-              key={p.id}
-              onClick={() => onIndexChange(i)}
-              aria-label={`Show ${p.title}`}
-              className={`h-1.5 rounded-full transition-all duration-300 ${
-                i === idx
-                  ? "w-6 bg-ice"
-                  : "w-1.5 bg-white/25 hover:bg-white/50"
-              }`}
-            />
-          ))}
+              onClick={() => go(-1)}
+              className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-slateSurface text-mutedMeta transition hover:border-white/30 hover:text-ice"
+              aria-label="Previous featured item"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => go(1)}
+              className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-slateSurface text-mutedMeta transition hover:border-white/30 hover:text-ice"
+              aria-label="Next featured item"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
     </section>

@@ -174,12 +174,37 @@ export interface EnrichReport {
   errors: string[];
 }
 
+export interface AdvancedSettings {
+  downloadDir: string;
+  transferStreams: number;
+  streamChunkKib: number;
+  heartbeatSecs: number;
+  mpvHwdec: "auto-safe" | "auto" | "no";
+  mpvExtraArgs: string;
+  autoPlayNext: boolean;
+  autoEnrichOnScan: boolean;
+}
+
 export interface MuxySettings {
   deviceName: string;
   downloadDir: string;
+  defaultDownloadDir: string;
   tmdbConfigured: boolean;
   tmdbSource: string;
   ffmpegAvailable: boolean;
+  advanced: AdvancedSettings;
+}
+
+export interface ShowGroup {
+  key: string;
+  title: string;
+  category: FolderCategory;
+  lead: CatalogEntry;
+  nextEpisode: CatalogEntry;
+  episodes: CatalogEntry[];
+  seasons: number[];
+  online: boolean;
+  episodeCount: number;
 }
 
 export interface MpvTrack {

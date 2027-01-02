@@ -18,8 +18,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Maya-69/muxy/releases/tag/v0.1.0">
-    <img src="https://img.shields.io/badge/Download_v0.1.0-F1EDE1?style=for-the-badge&logo=github&logoColor=000000" alt="Download v0.1.0" />
+  <a href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+    <img src="https://img.shields.io/badge/Download_v0.1.1-F1EDE1?style=for-the-badge&logo=github&logoColor=000000" alt="Download v0.1.1" />
+  </a>
+  <a href="https://maya-69.github.io/muxy/">
+    <img src="https://img.shields.io/badge/Website-161614?style=for-the-badge&logo=googlechrome&logoColor=F1EDE1" alt="Muxy Website" />
   </a>
   <a href="https://github.com/Maya-69/muxy/releases">
     <img src="https://img.shields.io/badge/All_Releases-161614?style=for-the-badge&logo=rocket&logoColor=F1EDE1" alt="All Releases" />
@@ -61,13 +64,19 @@ flowchart LR
 
 ## Screenshots
 
-No clean release screenshots are committed yet so this README never displays outdated debug captures or fake mockups.
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/01-desktop-home.jpg" width="420" alt="Desktop Home" /><br/><sub><b>Desktop Home</b> · Hero carousel &amp; unified library</sub></td>
+    <td align="center"><img src="docs/screenshots/02-desktop-transfers.png" width="420" alt="Desktop Transfers" /><br/><sub><b>Desktop Transfers</b> · Built-in aria2c &amp; live upload/download</sub></td>
+  </tr>
+</table>
 
-To add real screenshots to `docs/screenshots/`, capture clean demo-library views (no personal media, IPs, or hostnames):
-- `01-desktop-home.png` — Desktop Home shelf & stacked hero carousel (*Obsidian Ice*)
-- `02-desktop-shares.png` — Desktop Share Modal / Shares tab
-- `03-android-home.png` — Android horizontal poster shelves with *Continue Watching*
-- `04-android-detail.png` — Android full-bleed detail screen & playback controls
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/03-android-home.jpg" width="210" alt="Android Home" /><br/><sub><b>Android Home</b> · Continue Watching &amp; shelves</sub></td>
+    <td align="center"><img src="docs/screenshots/04-android-folders.png" width="210" alt="Android Folders" /><br/><sub><b>Android Folders</b> · Multi-folder library setup</sub></td>
+  </tr>
+</table>
 
 ---
 
@@ -87,7 +96,7 @@ To add real screenshots to `docs/screenshots/`, capture clean demo-library views
 
 ## Install
 
-Download prebuilt artifacts from the [**v0.1.0 release**](https://github.com/Maya-69/muxy/releases/tag/v0.1.0):
+Download prebuilt artifacts from the [**v0.1.1 release**](https://github.com/Maya-69/muxy/releases/tag/v0.1.1) or the [**Muxy website**](https://maya-69.github.io/muxy/):
 
 | Platform | Artifact | Notes |
 | :--- | :--- | :--- |

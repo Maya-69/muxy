@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  FolderOpen,
   HardDrive,
   Palette,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Tv,
 } from "lucide-react";
@@ -17,9 +20,15 @@ import {
   type RadiusMode,
   type UiPreferences,
 } from "../styles/themes";
-import type { EnrichReport, MuxySettings, NodeStatus } from "../types/muxy";
+import { muxyApi } from "../lib/api";
+import type {
+  AdvancedSettings,
+  EnrichReport,
+  MuxySettings,
+  NodeStatus,
+} from "../types/muxy";
 
-type SettingsSection = "appearance" | "metadata" | "system";
+type SettingsSection = "appearance" | "metadata" | "system" | "advanced";
 
 interface Props {
   prefs: UiPreferences;
@@ -33,6 +42,7 @@ interface Props {
   enriching: boolean;
   enrichReport: EnrichReport | null;
   busy: boolean;
+  onSettingsUpdated: () => void;
 }
 
 function SegOption({
@@ -70,9 +80,90 @@ export function SettingsView({
   enriching,
   enrichReport,
   busy,
+  onSettingsUpdated,
 }: Props) {
   const [section, setSection] = useState<SettingsSection>("appearance");
+  const [advDraft, setAdvDraft] = useState<AdvancedSettings | null>(
+    settings?.advanced ?? null,
+  );
+  const [advMsg, setAdvMsg] = useState<string | null>(null);
+  const [dlPathInput, setDlPathInput] = useState<string>(
+    settings?.downloadDir ?? "",
+  );
   const patch = (p: Partial<UiPreferences>) => onPrefsChange({ ...prefs, ...p });
+
+  useEffect(() => {
+    if (settings?.advanced && !advDraft) {
+      setAdvDraft(settings.advanced);
+    }
+    if (settings?.downloadDir && !dlPathInput) {
+      setDlPathInput(settings.downloadDir);
+    }
+  }, [settings]);
+
+  const handleBrowseDownloadDir = async () => {
+    const picked = await muxyApi.pickFolder();
+    if (!picked) return;
+    setDlPathInput(picked);
+    try {
+      await muxyApi.setDownloadDir(picked);
+      setAdvDraft((d) => (d ? { ...d, downloadDir: picked } : d));
+      setAdvMsg(`Download folder updated to ${picked}`);
+      onSettingsUpdated();
+    } catch (e) {
+      setAdvMsg(String(e));
+    }
+  };
+
+  const handleSaveDownloadDir = async () => {
+    if (!dlPathInput.trim()) return;
+    try {
+      const saved = await muxyApi.setDownloadDir(dlPathInput.trim());
+      setDlPathInput(saved);
+      setAdvDraft((d) => (d ? { ...d, downloadDir: saved } : d));
+      setAdvMsg(`Download folder saved: ${saved}`);
+      onSettingsUpdated();
+    } catch (e) {
+      setAdvMsg(String(e));
+    }
+  };
+
+  const handleResetDownloadDir = async () => {
+    try {
+      const def = await muxyApi.resetDownloadDir();
+      setDlPathInput(def);
+      setAdvDraft((d) => (d ? { ...d, downloadDir: def } : d));
+      setAdvMsg(`Reset download folder to default: ${def}`);
+      onSettingsUpdated();
+    } catch (e) {
+      setAdvMsg(String(e));
+    }
+  };
+
+  const handleSaveAdvanced = async () => {
+    if (!advDraft) return;
+    try {
+      const saved = await muxyApi.saveAdvancedSettings(advDraft);
+      setAdvDraft(saved);
+      setDlPathInput(saved.downloadDir);
+      setAdvMsg("Advanced settings saved.");
+      onSettingsUpdated();
+    } catch (e) {
+      setAdvMsg(String(e));
+    }
+  };
+
+  const handleResetAdvanced = async () => {
+    try {
+      const saved = await muxyApi.resetAdvancedSettings();
+      setAdvDraft(saved);
+      setDlPathInput(saved.downloadDir);
+      setAdvMsg("Advanced settings reset to defaults.");
+      onSettingsUpdated();
+    } catch (e) {
+      setAdvMsg(String(e));
+    }
+  };
 
   return (
     <div className="space-y-6 muxy-enter">
@@ -91,6 +182,7 @@ export function SettingsView({
               ["appearance", "Appearance", Palette],
               ["metadata", "Metadata & Artwork", Sparkles],
               ["system", "Playback & Storage", HardDrive],
+              ["advanced", "Advanced", SlidersHorizontal],
             ] as [SettingsSection, string, typeof Palette][]
           ).map(([id, label, Icon]) => {
             const active = section === id;
@@ -447,46 +539,229 @@ export function SettingsView({
         </section>
       )}
 
-      {/* PLAYBACK & STORAGE SECTION */}
+      {/* PLAYBACK & STORAGE SECTION (with editable Download Path — Bug #3!) */}
       {section === "system" && (
-        <div className="grid gap-4 md:grid-cols-2">
-          <div className="muxy-card-surface space-y-2 border border-white/10 p-5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-mutedMeta">
-              This Device
+        <div className="space-y-4">
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="muxy-card-surface space-y-2 border border-white/10 p-5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-mutedMeta">
+                This Device
+              </div>
+              <div className="text-base font-bold text-ice">
+                {status?.deviceName ?? settings?.deviceName ?? "Muxy Desktop"}
+              </div>
+              <div className="text-xs text-mutedMeta">
+                Platform: <span className="capitalize text-ice">{status?.platform ?? "desktop"}</span> · Version{" "}
+                <span className="text-ice">{status?.version ?? "0.1.1"}</span>
+              </div>
+              <div className="text-xs text-mutedMeta">
+                Network:{" "}
+                <span className="text-ice">
+                  {status?.tailscaleIp
+                    ? `Tailscale ${status.tailscaleIp}:${status.listenPort}`
+                    : `LAN Port ${status?.listenPort ?? 47820}`}
+                </span>
+              </div>
             </div>
-            <div className="text-base font-bold text-ice">
-              {status?.deviceName ?? settings?.deviceName ?? "Muxy Desktop"}
-            </div>
-            <div className="text-xs text-mutedMeta">
-              Platform: <span className="capitalize text-ice">{status?.platform ?? "desktop"}</span> · Version{" "}
-              <span className="text-ice">{status?.version ?? "0.1.0-alpha.1"}</span>
-            </div>
-            <div className="text-xs text-mutedMeta">
-              Network:{" "}
-              <span className="text-ice">
-                {status?.tailscaleIp
-                  ? `Tailscale ${status.tailscaleIp}:${status.listenPort}`
-                  : `LAN Port ${status?.listenPort ?? 47820}`}
-              </span>
+
+            <div className="muxy-card-surface space-y-2 border border-white/10 p-5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-mutedMeta">
+                Engine Status
+              </div>
+              <div className="text-xs text-mutedMeta">
+                Transfers: <span className="text-online">Built-in aria2c sidecar</span> with crash-resume
+              </div>
+              <div className="text-xs text-mutedMeta">
+                Playback:{" "}
+                <span className="text-online">mpv GPU Direct Play</span> + inline HTML5 player
+              </div>
+              <div className="text-xs text-mutedMeta">
+                Metadata:{" "}
+                <span className={settings?.ffmpegAvailable ? "text-online" : "text-amber-300"}>
+                  {settings?.ffmpegAvailable ? "ffmpeg detected" : "ffmpeg not found in PATH"}
+                </span>
+              </div>
             </div>
           </div>
 
-          <div className="muxy-card-surface space-y-2 border border-white/10 p-5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-mutedMeta">
-              Downloads & Engine
+          <section className="muxy-card-surface space-y-3 border border-white/10 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-ice">Default Download Save Path</h2>
+                <p className="text-xs text-mutedMeta">
+                  Where downloaded movies, episodes, and transfers from other devices are saved.
+                </p>
+              </div>
+              <button
+                onClick={() => void handleResetDownloadDir()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-obsidian/50 px-3 py-1.5 text-xs text-mutedMeta hover:text-ice"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset Default
+              </button>
             </div>
-            <div className="truncate font-mono text-xs text-ice">
-              {settings?.downloadDir ?? status?.downloadDir ?? "Downloads/muxy"}
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                value={dlPathInput}
+                onChange={(e) => setDlPathInput(e.target.value)}
+                placeholder={settings?.defaultDownloadDir ?? "Downloads/muxy"}
+                className="flex-1 rounded-full border border-white/10 bg-obsidian px-4 py-2 font-mono text-xs text-ice focus:border-accent/50 focus:outline-none"
+              />
+              <button
+                onClick={() => void handleBrowseDownloadDir()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-full border border-white/15 bg-slateSurface px-4 py-2 text-xs text-ice hover:border-white/30"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                Browse
+              </button>
+              <button
+                onClick={() => void handleSaveDownloadDir()}
+                className="rounded-full bg-ice px-5 py-2 text-xs font-semibold text-obsidian hover:bg-accent hover:text-accentInk"
+              >
+                Save Path
+              </button>
             </div>
-            <div className="text-xs text-mutedMeta">
-              Transfers: <span className="text-online">aria2c sidecar</span> with crash-resume
-            </div>
-            <div className="text-xs text-mutedMeta">
-              Inline Playback:{" "}
-              <span className="text-online">mpv embedded GPU Direct Play</span> + HTML5 Ambilight
+            {advMsg && <div className="text-xs text-online">{advMsg}</div>}
+          </section>
+        </div>
+      )}
+
+      {/* ADVANCED SETTINGS (Warning banner + tuning knobs + Reset to Defaults — Bug #11!) */}
+      {section === "advanced" && advDraft && (
+        <section className="muxy-card-surface space-y-5 border border-white/10 p-6">
+          <div className="flex items-start gap-3 rounded-mxSm border border-amber-400/35 bg-amber-500/10 p-4 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+            <div>
+              <div className="font-semibold text-amber-200">
+                Advanced Options — Proceed Carefully
+              </div>
+              <p className="mt-0.5 text-amber-200/80">
+                Changing transfer streams, chunk sizes, or mpv flags can affect performance or break playback on some machines. Use <strong>Reset to Defaults</strong> anytime to recover.
+              </p>
             </div>
           </div>
-        </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <label className="block space-y-1.5 text-xs">
+              <span className="font-medium text-ice">Parallel Transfer Streams</span>
+              <input
+                type="number"
+                min={0}
+                max={16}
+                value={advDraft.transferStreams}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, transferStreams: Math.max(0, Math.min(16, Number(e.target.value) || 0)) })
+                }
+                className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice focus:outline-none"
+              />
+              <span className="text-[10px] text-mutedMeta">0 = Auto (2 LAN / 4 Tailscale), max 16</span>
+            </label>
+
+            <label className="block space-y-1.5 text-xs">
+              <span className="font-medium text-ice">HTTP Range Chunk Size (KiB)</span>
+              <input
+                type="number"
+                min={64}
+                max={4096}
+                step={64}
+                value={advDraft.streamChunkKib}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, streamChunkKib: Math.max(64, Math.min(4096, Number(e.target.value) || 512)) })
+                }
+                className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice focus:outline-none"
+              />
+              <span className="text-[10px] text-mutedMeta">Default: 512 KiB (64–4096 KiB)</span>
+            </label>
+
+            <label className="block space-y-1.5 text-xs">
+              <span className="font-medium text-ice">Peer Heartbeat Interval (sec)</span>
+              <input
+                type="number"
+                min={5}
+                max={60}
+                value={advDraft.heartbeatSecs}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, heartbeatSecs: Math.max(5, Math.min(60, Number(e.target.value) || 10)) })
+                }
+                className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice focus:outline-none"
+              />
+              <span className="text-[10px] text-mutedMeta">Default: 10s (5–60s)</span>
+            </label>
+
+            <label className="block space-y-1.5 text-xs">
+              <span className="font-medium text-ice">mpv Hardware Decoding</span>
+              <select
+                value={advDraft.mpvHwdec}
+                onChange={(e) =>
+                  setAdvDraft({
+                    ...advDraft,
+                    mpvHwdec: e.target.value as AdvancedSettings["mpvHwdec"],
+                  })
+                }
+                className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 text-xs text-ice focus:outline-none"
+              >
+                <option value="auto-safe">auto-safe (Recommended)</option>
+                <option value="auto">auto (Aggressive GPU)</option>
+                <option value="no">no (Software CPU only)</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1.5 text-xs sm:col-span-2">
+              <span className="font-medium text-ice">Extra mpv CLI Flags</span>
+              <input
+                value={advDraft.mpvExtraArgs}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, mpvExtraArgs: e.target.value })
+                }
+                placeholder="e.g. --volume-max=200 --sub-font-size=44"
+                className="w-full rounded-full border border-white/10 bg-obsidian px-4 py-2 font-mono text-xs text-ice placeholder:text-mutedMeta focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-6 border-t border-white/10 pt-4 text-xs text-ice">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={advDraft.autoPlayNext}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, autoPlayNext: e.target.checked })
+                }
+                className="h-4 w-4 accent-white"
+              />
+              <span>Auto-play next episode</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={advDraft.autoEnrichOnScan}
+                onChange={(e) =>
+                  setAdvDraft({ ...advDraft, autoEnrichOnScan: e.target.checked })
+                }
+                className="h-4 w-4 accent-white"
+              />
+              <span>Auto-fetch metadata &amp; thumbnails after scan</span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+            <button
+              onClick={() => void handleResetAdvanced()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-obsidian/50 px-4 py-2 text-xs text-mutedMeta hover:border-white/30 hover:text-ice"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to Defaults
+            </button>
+            <button
+              onClick={() => void handleSaveAdvanced()}
+              className="rounded-full bg-ice px-6 py-2 text-xs font-semibold text-obsidian hover:bg-accent hover:text-accentInk"
+            >
+              Save Advanced Settings
+            </button>
+          </div>
+
+          {advMsg && <div className="text-xs text-online">{advMsg}</div>}
+        </section>
       )}
     </div>
   );

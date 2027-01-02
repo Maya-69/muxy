@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Muxy — Stream &amp; Transfer Across Your Devices</title>
+    <meta
+      name="description"
+      content="Fast, minimalist cross-platform media hub and peer file-transfer app for Windows, Linux, and Android."
+    />
+    <link rel="icon" type="image/png" href="icon.png" />
+    <style>
+      :root {
+        --bg: #000000;
+        --surface: #0e0e0d;
+        --card: #151513;
+        --card-hover: #1c1c19;
+        --cream: #f1ede1;
+        --muted: #9a9587;
+        --border: rgba(241, 237, 225, 0.14);
+        --border-strong: rgba(241, 237, 225, 0.28);
+        --online: #4ade80;
+        --radius: 24px;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        background: var(--bg);
+        color: var(--cream);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body {
+        min-height: 100vh;
+        background:
+          radial-gradient(60% 42% at 88% 4%, rgba(241, 237, 225, 0.13), transparent 70%),
+          radial-gradient(45% 38% at 10% 18%, rgba(154, 149, 135, 0.08), transparent 70%),
+          var(--bg);
+        color: var(--cream);
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .wrap {
+        width: 100%;
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      /* Editorial top header (Ref #1 hairline + Ref #2 minimal nav) */
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        backdrop-filter: blur(14px);
+        background: rgba(0, 0, 0, 0.72);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .nav {
+        height: 68px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand img.mascot {
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+      }
+
+      .brand img.wordmark {
+        height: 22px;
+        width: auto;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .nav-links a:hover {
+        color: var(--cream);
+      }
+
+      .nav-cta {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--cream);
+        color: #000000;
+        font-size: 13px;
+        font-weight: 700;
+        padding: 9px 18px;
+        border-radius: 999px;
+        transition: transform 0.16s ease, opacity 0.16s ease;
+      }
+
+      .nav-cta:hover {
+        transform: translateY(-1px);
+        opacity: 0.92;
+      }
+
+      /* Hero section (Ref #2 minimal airy layout in Noir Cream palette) */
+      .hero {
+        padding: 84px 0 64px;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 22px;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 14px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: rgba(241, 237, 225, 0.05);
+        font-size: 12px;
+        color: var(--cream);
+        letter-spacing: 0.03em;
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--online);
+      }
+
+      .hero h1 {
+        max-width: 760px;
+        font-size: clamp(2.3rem, 5.2vw, 4.1rem);
+        line-height: 1.06;
+        letter-spacing: -0.035em;
+        font-weight: 800;
+        color: var(--cream);
+      }
+
+      .hero h1 em {
+        font-style: italic;
+        font-weight: 600;
+        color: var(--muted);
+      }
+
+      .hero p {
+        max-width: 560px;
+        font-size: 16px;
+        line-height: 1.6;
+        color: var(--muted);
+      }
+
+      /* Minimal search / quick-filter bar (Ref #2 centerpiece!) */
+      .search-bar {
+        margin-top: 8px;
+        width: 100%;
+        max-width: 480px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 6px 6px 20px;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface);
+      }
+
+      .search-bar input {
+        flex: 1;
+        min-width: 0;
+        background: transparent;
+        border: none;
+        outline: none;
+        color: var(--cream);
+        font-size: 14px;
+      }
+
+      .search-bar input::placeholder {
+        color: var(--muted);
+      }
+
+      .search-bar button {
+        border: none;
+        cursor: pointer;
+        border-radius: 999px;
+        background: var(--cream);
+        color: #000000;
+        font-size: 12px;
+        font-weight: 700;
+        padding: 10px 18px;
+      }
+
+      /* Download Cards Section (Ref #2 clean 3-column grid!) */
+      .section {
+        padding: 40px 0 64px;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 22px;
+      }
+
+      .section-head h2 {
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+
+      .filter-pills {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .filter-btn {
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+        padding: 7px 14px;
+        border-radius: 999px;
+        transition: all 0.15s ease;
+      }
+
+      .filter-btn.active,
+      .filter-btn:hover {
+        background: var(--cream);
+        color: #000000;
+        border-color: var(--cream);
+      }
+
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 18px;
+      }
+
+      @media (max-width: 860px) {
+        .grid-3 {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          display: none;
+        }
+      }
+
+      .dl-card {
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--card);
+        padding: 26px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 24px;
+        transition: border-color 0.2s ease, transform 0.2s ease, background 0.2s ease;
+      }
+
+      .dl-card:hover {
+        border-color: var(--border-strong);
+        background: var(--card-hover);
+        transform: translateY(-2px);
+      }
+
+      .dl-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .dl-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        background: rgba(241, 237, 225, 0.08);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 15px;
+      }
+
+      .dl-tag {
+        font-size: 11px;
+        color: var(--muted);
+        border: 1px solid var(--border);
+        padding: 4px 10px;
+        border-radius: 999px;
+      }
+
+      .dl-card h3 {
+        font-size: 20px;
+        font-weight: 700;
+        margin-top: 14px;
+      }
+
+      .dl-card p {
+        font-size: 13px;
+        color: var(--muted);
+        line-height: 1.55;
+        margin-top: 6px;
+      }
+
+      .dl-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 11px 18px;
+        border-radius: 999px;
+        background: var(--cream);
+        color: #000000;
+        font-size: 13px;
+        font-weight: 700;
+        transition: opacity 0.15s ease;
+      }
+
+      .btn-primary:hover {
+        opacity: 0.9;
+      }
+
+      .btn-ghost {
+        display: inline-flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 18px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--cream);
+        font-size: 12px;
+        font-weight: 600;
+        transition: border-color 0.15s ease;
+      }
+
+      .btn-ghost:hover {
+        border-color: var(--border-strong);
+      }
+
+      /* Screenshots */
+      .shots-desktop {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+        margin-bottom: 16px;
+      }
+
+      .shots-mobile {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 260px));
+        justify-content: center;
+        gap: 16px;
+      }
+
+      @media (max-width: 720px) {
+        .shots-desktop,
+        .shots-mobile {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .shot-card {
+        border-radius: 18px;
+        overflow: hidden;
+        border: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .shot-card img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      .shot-cap {
+        padding: 10px 14px;
+        font-size: 12px;
+        color: var(--muted);
+        border-top: 1px solid var(--border);
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 32px 0 44px;
+        margin-top: 24px;
+      }
+
+      .foot {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .foot a:hover {
+        color: var(--cream);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <a href="#" class="brand">
+          <img class="mascot" src="icon.png" alt="Muxy" />
+          <img class="wordmark" src="muxy-wordmark.png" alt="muxy" />
+        </a>
+        <nav class="nav-links">
+          <a href="#downloads">Downloads</a>
+          <a href="#screenshots">Screenshots</a>
+          <a href="https://github.com/Maya-69/muxy" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <a class="nav-cta" href="#downloads">Download</a>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section class="hero">
+        <div class="pill">
+          <span class="dot"></span>
+          <span id="version-badge">v0.1.1 · Open Source</span>
+        </div>
+
+        <h1>Stream &amp; transfer media across <em>every</em> device.</h1>
+
+        <p>
+          One fast, minimalist library for Windows, Linux, and Android. Watch at original quality with
+          <strong>mpv</strong> / <strong>libmpv</strong>, resume transfers with built-in
+          <strong>aria2c</strong>, and share temporary links over Tailscale.
+        </p>
+
+        <form class="search-bar" onsubmit="event.preventDefault(); filterPlatform(document.getElementById('q').value);">
+          <input id="q" type="text" placeholder="Find Windows, Linux, AppImage, APK..." oninput="filterPlatform(this.value)" />
+          <button type="submit">Find</button>
+        </form>
+      </section>
+
+      <section id="downloads" class="section">
+        <div class="section-head">
+          <h2>Download Muxy</h2>
+          <div class="filter-pills">
+            <button class="filter-btn active" onclick="setFilter('all', this)">All</button>
+            <button class="filter-btn" onclick="setFilter('windows', this)">Windows</button>
+            <button class="filter-btn" onclick="setFilter('linux', this)">Linux</button>
+            <button class="filter-btn" onclick="setFilter('android', this)">Android</button>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <article class="dl-card" data-platform="windows exe msi nsis installer desktop">
+            <div>
+              <div class="dl-top">
+                <div class="dl-icon">W</div>
+                <span class="dl-tag">x64 · Installer</span>
+              </div>
+              <h3>Windows</h3>
+              <p>Windows 10/11 installer bundling <strong>aria2c</strong> and <strong>mpv</strong> for instant Direct Play with zero setup.</p>
+            </div>
+            <div class="dl-actions">
+              <a id="dl-win-exe" class="btn-primary" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>Setup (.exe)</span><span>↓</span>
+              </a>
+              <a id="dl-win-msi" class="btn-ghost" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>Windows Installer (.msi)</span><span>→</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="dl-card" data-platform="linux appimage deb ubuntu debian desktop">
+            <div>
+              <div class="dl-top">
+                <div class="dl-icon">L</div>
+                <span class="dl-tag">amd64</span>
+              </div>
+              <h3>Linux</h3>
+              <p>Portable AppImage or Debian/Ubuntu package with bundled <strong>aria2c</strong>. Uses system <strong>mpv</strong> when installed.</p>
+            </div>
+            <div class="dl-actions">
+              <a id="dl-lin-appimage" class="btn-primary" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>AppImage</span><span>↓</span>
+              </a>
+              <a id="dl-lin-deb" class="btn-ghost" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>Debian Package (.deb)</span><span>→</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="dl-card" data-platform="android apk arm64 mobile phone">
+            <div>
+              <div class="dl-top">
+                <div class="dl-icon">A</div>
+                <span class="dl-tag">Android 8.0+</span>
+              </div>
+              <h3>Android</h3>
+              <p>Native Kotlin + Compose app with bundled <strong>libmpv</strong>, portrait QR pairing, and background Downloads/muxy transfers.</p>
+            </div>
+            <div class="dl-actions">
+              <a id="dl-and-arm64" class="btn-primary" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>arm64-v8a (.apk)</span><span>↓</span>
+              </a>
+              <a id="dl-and-univ" class="btn-ghost" href="https://github.com/Maya-69/muxy/releases/tag/v0.1.1">
+                <span>Universal APK</span><span>→</span>
+              </a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="screenshots" class="section">
+        <div class="section-head">
+          <h2>Inside Muxy</h2>
+          <a class="filter-btn" href="https://github.com/Maya-69/muxy/releases">All Releases ↗</a>
+        </div>
+
+        <div class="shots-desktop">
+          <figure class="shot-card">
+            <img src="screenshots/01-desktop-home.jpg" alt="Muxy Desktop Home" loading="lazy" />
+            <figcaption class="shot-cap">Desktop Home · Unified library &amp; hero carousel</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <img src="screenshots/02-desktop-transfers.png" alt="Muxy Desktop Transfers" loading="lazy" />
+            <figcaption class="shot-cap">Desktop Transfers · Built-in aria2c with live speed</figcaption>
+          </figure>
+        </div>
+
+        <div class="shots-mobile">
+          <figure class="shot-card">
+            <img src="screenshots/03-android-home.jpg" alt="Muxy Android Home" loading="lazy" />
+            <figcaption class="shot-cap">Android Home · Continue Watching &amp; shelves</figcaption>
+          </figure>
+          <figure class="shot-card">
+            <img src="screenshots/04-android-folders.png" alt="Muxy Android Folders" loading="lazy" />
+            <figcaption class="shot-cap">Android Folders · Multi-folder library setup</figcaption>
+          </figure>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot">
+        <div>Built by <a href="https://github.com/Maya-69"><strong>Mayuresh Sawant</strong></a> · MIT License</div>
+        <div>
+          <a href="https://github.com/Maya-69/muxy">Source</a> ·
+          <a href="https://github.com/Maya-69/muxy/releases">Releases</a> ·
+          <a href="mailto:sawantmayuresh2006@gmail.com">Contact</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      const FALLBACK_URL = "https://github.com/Maya-69/muxy/releases/tag/v0.1.1";
+
+      function setFilter(kind, btn) {
+        document.querySelectorAll(".filter-btn[onclick]").forEach((b) => b.classList.remove("active"));
+        if (btn) btn.classList.add("active");
+        document.querySelectorAll(".dl-card").forEach((card) => {
+          const hay = card.getAttribute("data-platform") || "";
+          card.style.display = kind === "all" || hay.includes(kind) ? "flex" : "none";
+        });
+      }
+
+      function filterPlatform(text) {
+        const q = (text || "").trim().toLowerCase();
+        document.querySelectorAll(".dl-card").forEach((card) => {
+          const hay = (card.getAttribute("data-platform") || "") + " " + card.innerText.toLowerCase();
+          card.style.display = !q || hay.includes(q) ? "flex" : "none";
+        });
+      }
+
+      // Dynamically wire direct installer asset links from latest GitHub release
+      fetch("https://api.github.com/repos/Maya-69/muxy/releases?per_page=3")
+        .then((r) => (r.ok ? r.json() : []))
+        .then((releases) => {
+          const rel = releases.find((r) => !r.draft && (r.assets || []).length > 0);
+          if (!rel) return;
+          document.getElementById("version-badge").textContent = `${rel.tag_name} · Open Source`;
+          const pick = (fn) => (rel.assets || []).find((a) => fn(a.name.toLowerCase()));
+          const set = (id, asset) => {
+            const el = document.getElementById(id);
+            if (el) el.href = asset ? asset.browser_download_url : rel.html_url || FALLBACK_URL;
+          };
+          set("dl-win-exe", pick((n) => n.endsWith(".exe")));
+          set("dl-win-msi", pick((n) => n.endsWith(".msi")));
+          set("dl-lin-appimage", pick((n) => n.endsWith(".appimage")));
+          set("dl-lin-deb", pick((n) => n.endsWith(".deb")));
+          set("dl-and-arm64", pick((n) => n.includes("arm64-v8a") && n.endsWith(".apk")));
+          set("dl-and-univ", pick((n) => n.includes("universal") && n.endsWith(".apk")));
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

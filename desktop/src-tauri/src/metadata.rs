@@ -623,6 +623,10 @@ pub async fn enrich_local_library(
         errors: Vec::new(),
     };
 
+    // Deduplicate remote API lookups across episodes of the same series/season!
+    let mut lookup_cache: std::collections::HashMap<String, Option<MetadataCandidate>> =
+        std::collections::HashMap::new();
+
     for (item, folder_root, remote_stream_url) in items {
         let existing = db.get_media_metadata(&item.id).ok().flatten();
         if let Some(ref ex) = existing {
@@ -647,72 +651,100 @@ pub async fn enrich_local_library(
             .as_deref()
             .and_then(|root| safe_resolve_path(root, &item.relative_path));
 
+        // Immediately classify personal clips / episodic items even before network lookup
+        let initial_cat = crate::parser::infer_category(&parsed, item.category, None, false);
+        if initial_cat != item.category {
+            let _ = db.update_item_category(&item.id, initial_cat);
+        }
+
+        let norm_key = crate::parser::normalize_series_key(&parsed.title);
+        let cache_key = format!(
+            "{}::{}::{}",
+            initial_cat.as_str(),
+            norm_key,
+            parsed.season.unwrap_or(0)
+        );
+
+        let mut matched_cand: Option<MetadataCandidate> = None;
+
+        if initial_cat != FolderCategory::Personal {
+            if let Some(cached) = lookup_cache.get(&cache_key) {
+                matched_cand = cached.clone();
+            } else {
+                // Season-aware AniList search helper (tries "Title Season N" first when season >= 2)
+                let anilist_query_order: Vec<String> = match parsed.season {
+                    Some(s) if s >= 2 => vec![format!("{} Season {}", parsed.title, s), parsed.title.clone()],
+                    _ => vec![parsed.title.clone()],
+                };
+
+                let is_episodic = parsed.season.is_some() || parsed.episode.is_some();
+                match initial_cat {
+                    FolderCategory::Anime => {
+                        for q in &anilist_query_order {
+                            match search_anilist(q).await {
+                                Ok(cands) => {
+                                    if let Some(best) = cands.first() {
+                                        matched_cand = Some(best.clone());
+                                        break;
+                                    }
+                                }
+                                Err(e) => report.errors.push(format!("{q}: {e}")),
+                            }
+                        }
+                        if matched_cand.is_none() {
+                            if let Some(ref key) = tmdb_key {
+                                if let Ok(cands) = search_tmdb(key, &parsed.title, true, parsed.year).await {
+                                    matched_cand = cands.into_iter().next();
+                                }
+                            }
+                        }
+                    }
+                    FolderCategory::Movies | FolderCategory::Series => {
+                        let try_tv = initial_cat == FolderCategory::Series || is_episodic;
+                        if let Some(ref key) = tmdb_key {
+                            match search_tmdb(key, &parsed.title, try_tv, parsed.year).await {
+                                Ok(cands) => {
+                                    matched_cand = cands.into_iter().next();
+                                }
+                                Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
+                            }
+                        }
+                        // Fallback to AniList (zero-key!) for anime placed inside Movies/Series folders
+                        if matched_cand.is_none() {
+                            for q in &anilist_query_order {
+                                if let Ok(cands) = search_anilist(q).await {
+                                    if let Some(best) = cands.first() {
+                                        matched_cand = Some(best.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FolderCategory::Personal => {}
+                }
+                lookup_cache.insert(cache_key, matched_cand.clone());
+            }
+        }
+
         let mut matched = false;
-        match item.category {
-            FolderCategory::Anime => {
-                match search_anilist(&parsed.title).await {
-                    Ok(cands) => {
-                        if let Some(best) = cands.first() {
-                            if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
-                                .await
-                                .is_ok()
-                            {
-                                report.enriched += 1;
-                                matched = true;
-                            }
-                        }
-                    }
-                    Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
-                }
-                if !matched {
-                    if let Some(ref key) = tmdb_key {
-                        if let Ok(cands) = search_tmdb(key, &parsed.title, true, parsed.year).await {
-                            if let Some(best) = cands.first() {
-                                if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
-                                    .await
-                                    .is_ok()
-                                {
-                                    report.enriched += 1;
-                                    matched = true;
-                                }
-                            }
-                        }
-                    }
-                }
+        if let Some(ref best) = matched_cand {
+            let final_cat = crate::parser::infer_category(
+                &parsed,
+                initial_cat,
+                Some(best.source.as_str()),
+                false,
+            );
+            if final_cat != item.category {
+                let _ = db.update_item_category(&item.id, final_cat);
             }
-            FolderCategory::Movies | FolderCategory::Series => {
-                if let Some(ref key) = tmdb_key {
-                    match search_tmdb(key, &parsed.title, item.category == FolderCategory::Series, parsed.year).await {
-                        Ok(cands) => {
-                            if let Some(best) = cands.first() {
-                                if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
-                                    .await
-                                    .is_ok()
-                                {
-                                    report.enriched += 1;
-                                    matched = true;
-                                }
-                            }
-                        }
-                        Err(e) => report.errors.push(format!("{}: {e}", parsed.title)),
-                    }
-                }
-                // Fallback to AniList (zero-key!) for anime placed in a Series/Movies folder
-                if !matched {
-                    if let Ok(cands) = search_anilist(&parsed.title).await {
-                        if let Some(best) = cands.first() {
-                            if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
-                                .await
-                                .is_ok()
-                            {
-                                report.enriched += 1;
-                                matched = true;
-                            }
-                        }
-                    }
-                }
+            if apply_candidate(db, app_data_dir, &item.id, best, parsed.season, parsed.episode, false)
+                .await
+                .is_ok()
+            {
+                report.enriched += 1;
+                matched = true;
             }
-            FolderCategory::Personal => {}
         }
 
         // Fallback: extract representative non-black frame via ffmpeg (local path OR remote HTTP Range URL!)

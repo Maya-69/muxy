@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -385,6 +386,15 @@ private fun MuxyApp(
         }
     }
 
+    // Hierarchical back navigation (Bug #4: never exit app when inside Settings, Detail, or sub-tabs!)
+    BackHandler(enabled = showSettings || selectedDetail != null || tab != MuxyTab.HOME) {
+        when {
+            showSettings -> showSettings = false
+            selectedDetail != null -> selectedDetail = null
+            tab != MuxyTab.HOME -> tab = MuxyTab.HOME
+        }
+    }
+
     // Full-screen Settings overlay
     if (showSettings) {
         MuxySettingsScreen(
@@ -417,10 +427,16 @@ private fun MuxyApp(
     } else if (selectedDetail != null) {
         // Full-bleed native Detail Screen (Reference screens 2 & 3!)
         val entry = selectedDetail!!
-        val baseTitle = entry.item.title.substringBefore(" - ").trim().lowercase()
+        val showKey = normalizeAndroidShowKey(entry.item.title)
         val related = catalog
-            .filter { it.item.category == entry.item.category && it.item.title.lowercase().startsWith(baseTitle.take(12)) }
-            .sortedWith(compareBy({ it.item.season ?: 0 }, { it.item.episode ?: 0 }, { it.item.title }))
+            .filter { normalizeAndroidShowKey(it.item.title) == showKey }
+            .sortedWith(
+                compareBy(
+                    { it.item.season ?: 0 },
+                    { extractAndroidEpisodeNumber(it) ?: 9999 },
+                    { it.item.relativePath }
+                )
+            )
         MuxyDetailScreen(
             entry = entry,
             relatedEpisodes = related,

@@ -161,6 +161,7 @@ pub fn scan_folder(
             .and_then(|n| n.to_str())
             .unwrap_or(&rel);
         let parsed = crate::parser::parse_media_filename(file_name, folder.category);
+        let auto_category = crate::parser::infer_category(&parsed, folder.category, None, false);
         let title = parsed.title;
         let container = entry
             .path()
@@ -174,7 +175,7 @@ pub fn scan_folder(
             folder_id: folder.id.clone(),
             relative_path: rel,
             title,
-            category: folder.category,
+            category: auto_category,
             size_bytes,
             mtime_ms,
             fast_hash,

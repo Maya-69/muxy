@@ -421,10 +421,15 @@ class MuxyTransferService : Service() {
 
     private fun exportToDownloadsMuxy(context: Context, partFile: File, fileName: String): String {
         val safeName = MuxyTransferHelpers.sanitizeFileName(fileName)
+        val subFolder = context.getSharedPreferences("muxy_advanced", Context.MODE_PRIVATE)
+            .getString("download_subfolder", "muxy")
+            ?.trim()
+            ?.replace(Regex("[/\\\\:*?\"<>|]"), "")
+            ?.ifEmpty { "muxy" } ?: "muxy"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/muxy")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$subFolder")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -438,10 +443,10 @@ class MuxyTransferService : Service() {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            return "${MuxyDefaults.DEFAULT_DOWNLOAD_FOLDER}/$safeName"
+            return "Downloads/$subFolder/$safeName"
         } else {
             @Suppress("DEPRECATION")
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "muxy")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subFolder)
             dir.mkdirs()
             val target = File(dir, safeName)
             FileInputStream(partFile).use { input ->

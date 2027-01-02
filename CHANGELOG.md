@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-01
+
+### Added
+- **Brand Identity & Website**: Added user mascot logo across Windows, Linux, and Android (adaptive + monochrome themed + notification icons), custom vintage script `muxy` wordmark, **Noir Cream** selectable theme (`#000000` OLED + `#F1EDE1` cream), real README screenshots, and a minimalist GitHub Pages site (`docs/index.html`).
+- **Grouped Series/Anime & Detail Pages**: Grouped duplicate episode cards into single show cards on Desktop with episode counts, direct hover play, and a sleek new `SeriesDetailView` (backdrop, poster, collapsible synopsis, season/range filters, search, sort, 2-column episode cards).
+- **Theater Player Overhaul**: Redesigned Desktop `TheaterPlayerView` with a scrollable right-hand Episodes panel (full width for standalone videos), `Autoplay` / `Auto Next` toggles, `Prev` / `Next` episode buttons, `Share`, `Download`, and instant open loading state.
+- **Customizable Save Paths & Advanced Settings**: Added editable Download Folder picker (Desktop) / subfolder setting (Android) plus an **Advanced** settings tab with warning banner, parallel transfer streams, HTTP chunk size, heartbeat interval, `mpv` hwdec/extra flags, auto-next, auto-enrich toggles, and one-click Reset to Defaults.
+
+### Fixed
+- Aligned Desktop hero carousel arrows cleanly beside pagination dots and added a prominent **Continue Watching** shelf on Home.
+- Fixed Android hierarchical system Back button navigation (`BackHandler`) so Back steps up through Settings, Detail, and sub-tabs instead of exiting the app.
+- Fixed Android episode pills showing `•` dots by parsing `Episode XX` / `SxxExx` / ` - XX` patterns with range tabs and proper `widthIn(min = 48.dp)` chips.
+- Upgraded Rust & Android filename parsers (`Dual-Audio`, `Opus 5 1`, dots, `Season N`, `Episode XX`, screen recording detection), added per-series lookup caching (20× faster enrichment), season-aware AniList queries, and automatic category detection (`Anime` / `Series` / `Movies` / `Personal`).
+- Eliminated click-to-play UI stall with instant view opening and an `800ms` timeout cap on remote subtitle probing.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

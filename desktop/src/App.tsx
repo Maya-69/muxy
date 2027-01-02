@@ -4,8 +4,6 @@ import {
   ArrowLeftRight,
   Bell,
   CheckSquare,
-  ChevronLeft,
-  ChevronRight,
   Clapperboard,
   Film,
   FolderOpen,
@@ -32,15 +30,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  extractEpisodeNumber,
   formatBytes,
   formatDuration,
   formatEta,
   formatSpeed,
+  groupCatalogIntoShows,
   muxyApi,
 } from "./lib/api";
 import { DevicesView } from "./components/DevicesView";
 import { FixMatchModal } from "./components/FixMatchModal";
 import { HeroCarousel } from "./components/HeroCarousel";
+import { SeriesDetailView } from "./components/SeriesDetailView";
 import { SettingsView } from "./components/SettingsView";
 import { ShareModal } from "./components/ShareModal";
 import { SharesView } from "./components/SharesView";
@@ -65,6 +66,7 @@ import type {
   ShareLink,
   ShareProviderInfo,
   SharedFolder,
+  ShowGroup,
   TransferJob,
 } from "./types/muxy";
 
@@ -84,7 +86,9 @@ type QuickScope = "all" | "online" | "local";
 
 interface TheaterSession {
   entry: CatalogEntry;
+  episodes: CatalogEntry[];
   mode: "html5" | "mpv";
+  loading?: boolean;
   source: PlaybackSource | null;
   mpvInitial: MpvState | null;
 }
@@ -126,6 +130,7 @@ export default function App() {
   const [showFilters, setShowFilters] = useState(false);
   const [selectedGenre, setSelectedGenre] = useState<string>("All");
   const [heroIdx, setHeroIdx] = useState(0);
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const genreStripRef = useRef<HTMLDivElement | null>(null);
 
   const [status, setStatus] = useState<NodeStatus | null>(null);
@@ -246,6 +251,13 @@ export default function App() {
     return ["All", ...sorted.slice(0, 12)];
   }, [catalog]);
 
+  const groupedAll = useMemo(() => groupCatalogIntoShows(catalog), [catalog]);
+
+  const selectedGroup: ShowGroup | null = useMemo(() => {
+    if (!selectedGroupKey) return null;
+    return groupedAll.find((g) => g.key === selectedGroupKey) ?? null;
+  }, [groupedAll, selectedGroupKey]);
+
   const isBrowseTab =
     activeTab === "home" ||
     activeTab === "movies" ||
@@ -284,6 +296,16 @@ export default function App() {
       );
     });
   }, [activeTab, catalog, search, quickScope, selectedGenre]);
+
+  const groupedFiltered = useMemo(
+    () => groupCatalogIntoShows(filteredCatalog),
+    [filteredCatalog],
+  );
+
+  const heroItems = useMemo(
+    () => groupedFiltered.map((g) => g.nextEpisode),
+    [groupedFiltered],
+  );
 
   const gridColsClass = useMemo(() => {
     if (uiPrefs.density === "cozy") {
@@ -437,31 +459,41 @@ export default function App() {
     }
   };
 
-  // Hybrid theater launcher:
-  // - HTML5-friendly formats (MP4/WebM) open inline with real-time 15fps Ambilight halo
-  // - MKV/AVI/etc. (or forced mpv) open standalone mpv with sleek bottombar OSC + inline synced controls
-  const launchMpvTheater = async (entry: CatalogEntry) => {
+  // Hybrid theater launcher (instant 0ms open — Bug #5 fixed!):
+  const launchMpvTheater = async (entry: CatalogEntry, episodes: CatalogEntry[] = []) => {
+    const epList = episodes.length > 0 ? episodes : [entry];
+    setTheater({ entry, episodes: epList, mode: "mpv", loading: true, source: null, mpvInitial: null });
     const mpv = await muxyApi.mpvPlay(entry.id, entry.deviceId);
-    setTheater({ entry, mode: "mpv", source: null, mpvInitial: mpv });
+    setTheater({ entry, episodes: epList, mode: "mpv", loading: false, source: null, mpvInitial: mpv });
   };
 
-  const handleWatch = async (entry: CatalogEntry, forceMpv = false) => {
+  const handleWatch = async (
+    entry: CatalogEntry,
+    episodes: CatalogEntry[] = [],
+    forceMpv = false,
+  ) => {
     if (!entry.online) return;
     setError(null);
+    const epList =
+      episodes.length > 0
+        ? episodes
+        : (groupedAll.find((g) => g.episodes.some((e) => e.id === entry.id))?.episodes ?? [entry]);
     const ext = (entry.container ?? "").toLowerCase();
     const tryInlineHtml5 = !forceMpv && HTML5_FRIENDLY_EXTS.has(ext);
     try {
       if (tryInlineHtml5) {
+        setTheater({ entry, episodes: epList, mode: "html5", loading: true, source: null, mpvInitial: null });
         const source = await muxyApi.getPlaybackSource(entry.id, entry.deviceId);
-        setTheater({ entry, mode: "html5", source, mpvInitial: null });
+        setTheater({ entry, episodes: epList, mode: "html5", loading: false, source, mpvInitial: null });
       } else {
-        await launchMpvTheater(entry);
+        await launchMpvTheater(entry, epList);
       }
     } catch {
       try {
         const source = await muxyApi.getPlaybackSource(entry.id, entry.deviceId);
-        setTheater({ entry, mode: "html5", source, mpvInitial: null });
+        setTheater({ entry, episodes: epList, mode: "html5", loading: false, source, mpvInitial: null });
       } catch (err) {
+        setTheater(null);
         setError(String(err));
       }
     }
@@ -531,6 +563,7 @@ export default function App() {
 
   const navigate = (tab: NavTab) => {
     setTheater(null);
+    setSelectedGroupKey(null);
     setActiveTab(tab);
     setSelectedGenre("All");
     setHeroIdx(0);
@@ -833,19 +866,34 @@ export default function App() {
               </div>
             )}
 
-            {/* INLINE AMBIENT THEATER PLAYER (No popup! Ref #2) */}
+            {/* FULL-BLEED THEATER PLAYER (Reference #11) */}
             {theater ? (
               <TheaterPlayerView
                 entry={theater.entry}
+                episodes={theater.episodes}
                 mode={theater.mode}
+                loading={theater.loading}
                 source={theater.source}
                 mpvInitial={theater.mpvInitial}
+                autoNextDefault={settings?.advanced.autoPlayNext ?? true}
                 onBack={() => {
                   setTheater(null);
                   void refreshAll();
                 }}
-                onSwitchToMpv={(entry) => void launchMpvTheater(entry)}
+                onSelectEpisode={(ep) => void handleWatch(ep, theater.episodes)}
+                onSwitchToMpv={(entry) => void launchMpvTheater(entry, theater.episodes)}
+                onDownload={(entry) => void handleDownload(entry)}
+                onShare={(entry) => setShareEntry(entry)}
                 onProgressSaved={() => void refreshAll()}
+              />
+            ) : selectedGroup && isBrowseTab ? (
+              <SeriesDetailView
+                group={selectedGroup}
+                onBack={() => setSelectedGroupKey(null)}
+                onPlay={(ep, list) => void handleWatch(ep, list)}
+                onDownload={(ep) => void handleDownload(ep)}
+                onShare={(ep) => setShareEntry(ep)}
+                onFixMatch={(ep) => setFixMatchEntry(ep)}
               />
             ) : (
               <>
@@ -853,7 +901,7 @@ export default function App() {
                 {isBrowseTab && (
                   <div className="space-y-7 muxy-enter">
                     <HeroCarousel
-                      items={filteredCatalog}
+                      items={heroItems}
                       activeIndex={heroIdx}
                       layout={uiPrefs.heroLayout}
                       onIndexChange={setHeroIdx}
@@ -864,7 +912,80 @@ export default function App() {
                       onOpenFolders={() => navigate("folders")}
                     />
 
-                    {/* Genre Pill Strip with scroll arrows (Ref #1) */}
+                    {/* Continue Watching Shelf right on Home (Bug #2!) */}
+                    {activeTab === "home" && continueWatching.length > 0 && (
+                      <section className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h2 className="text-lg font-bold tracking-tight text-ice">
+                            Continue Watching
+                          </h2>
+                          <span className="rounded-full bg-slateSurface px-2.5 py-0.5 text-[11px] text-mutedMeta">
+                            {continueWatching.length}
+                          </span>
+                        </div>
+                        <div className="muxy-no-scrollbar flex gap-3.5 overflow-x-auto pb-1">
+                          {continueWatching.map((item) => {
+                            const thumb = item.backdropUrl || item.thumbnailUrl || item.posterUrl;
+                            const pct = Math.min(
+                              100,
+                              ((item.progress?.positionMs ?? 0) /
+                                Math.max(1, item.progress?.durationMs ?? 1)) *
+                                100,
+                            );
+                            const epNum = extractEpisodeNumber(item);
+                            return (
+                              <button
+                                key={item.id}
+                                onClick={() => {
+                                  if (item.online) void handleWatch(item);
+                                }}
+                                className="group flex w-64 shrink-0 flex-col gap-2 text-left"
+                              >
+                                <div className="relative aspect-video w-full overflow-hidden rounded-mx border border-white/10 bg-slateCard">
+                                  {thumb ? (
+                                    <img
+                                      src={thumb}
+                                      alt={item.title}
+                                      className={`h-full w-full object-cover transition duration-300 group-hover:scale-105 ${
+                                        item.online ? "" : "muxy-offline-poster"
+                                      }`}
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full items-center justify-center text-white/20">
+                                      <Film className="h-8 w-8" />
+                                    </div>
+                                  )}
+                                  <div className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/45">
+                                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-ice/90 text-obsidian shadow-lg">
+                                      <Play className="ml-0.5 h-4 w-4 fill-current" />
+                                    </span>
+                                  </div>
+                                  <div className="absolute inset-x-0 bottom-0 h-1 bg-black/65">
+                                    <div
+                                      className="h-full bg-accent"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="min-w-0 px-0.5">
+                                  <div className="truncate text-xs font-semibold text-ice group-hover:text-accent">
+                                    {item.title}
+                                  </div>
+                                  <div className="truncate text-[11px] text-mutedMeta">
+                                    {epNum != null ? `Ep ${epNum} · ` : ""}
+                                    {formatDuration(item.progress?.positionMs ?? 0)} /{" "}
+                                    {formatDuration(item.progress?.durationMs ?? 0)} ·{" "}
+                                    {item.deviceName}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Genre Pill Strip */}
                     {availableGenres.length > 1 && (
                       <div className="flex items-center gap-2">
                         <div
@@ -888,36 +1009,10 @@ export default function App() {
                             );
                           })}
                         </div>
-                        <div className="hidden shrink-0 items-center gap-1 sm:flex">
-                          <button
-                            onClick={() =>
-                              genreStripRef.current?.scrollBy({
-                                left: -240,
-                                behavior: "smooth",
-                              })
-                            }
-                            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-slateSurface text-mutedMeta hover:text-ice"
-                            aria-label="Scroll genres left"
-                          >
-                            <ChevronLeft className="h-4 w-4" />
-                          </button>
-                          <button
-                            onClick={() =>
-                              genreStripRef.current?.scrollBy({
-                                left: 240,
-                                behavior: "smooth",
-                              })
-                            }
-                            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-slateSurface text-mutedMeta hover:text-ice"
-                            aria-label="Scroll genres right"
-                          >
-                            <ChevronRight className="h-4 w-4" />
-                          </button>
-                        </div>
                       </div>
                     )}
 
-                    {/* Library Shelf / Grid */}
+                    {/* Library Shelf / Grid — Grouped by Series/Anime (Bug #7!) */}
                     <section className="space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-3">
@@ -927,7 +1022,7 @@ export default function App() {
                               : `${activeTab[0].toUpperCase()}${activeTab.slice(1)}`}
                           </h2>
                           <span className="rounded-full bg-slateSurface px-2.5 py-0.5 text-[11px] text-mutedMeta">
-                            {filteredCatalog.length}
+                            {groupedFiltered.length}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -944,7 +1039,7 @@ export default function App() {
                         </div>
                       </div>
 
-                      {filteredCatalog.length === 0 ? (
+                      {groupedFiltered.length === 0 ? (
                         <div className="rounded-mxLg border border-dashed border-white/15 bg-slateSurface/40 p-12 text-center">
                           <Film className="mx-auto mb-3 h-8 w-8 text-mutedMeta" />
                           <p className="text-sm text-mutedMeta">
@@ -967,38 +1062,30 @@ export default function App() {
                         </div>
                       ) : (
                         <div className={`grid ${gridColsClass}`}>
-                          {filteredCatalog.map((item) => {
+                          {groupedFiltered.map((group) => {
+                            const item = group.lead;
                             const art = item.posterUrl || item.thumbnailUrl;
+                            const prog = group.nextEpisode.progress;
                             const pct =
-                              item.progress &&
-                              !item.progress.watched &&
-                              item.progress.durationMs > 0 &&
-                              item.progress.positionMs > 5000
-                                ? Math.min(
-                                    100,
-                                    (item.progress.positionMs /
-                                      item.progress.durationMs) *
-                                      100,
-                                  )
+                              prog &&
+                              !prog.watched &&
+                              prog.durationMs > 0 &&
+                              prog.positionMs > 5000
+                                ? Math.min(100, (prog.positionMs / prog.durationMs) * 100)
                                 : 0;
                             return (
                               <article
-                                key={item.id}
+                                key={group.key}
                                 className="group flex flex-col gap-2"
                               >
                                 <div
                                   role="button"
                                   tabIndex={0}
-                                  onClick={() => {
-                                    if (item.online) void handleWatch(item);
-                                  }}
+                                  onClick={() => setSelectedGroupKey(group.key)}
                                   onKeyDown={(e) => {
-                                    if (
-                                      (e.key === "Enter" || e.key === " ") &&
-                                      item.online
-                                    ) {
+                                    if (e.key === "Enter" || e.key === " ") {
                                       e.preventDefault();
-                                      void handleWatch(item);
+                                      setSelectedGroupKey(group.key);
                                     }
                                   }}
                                   className="muxy-card-surface muxy-poster-hover relative aspect-[2/3] w-full cursor-pointer overflow-hidden border border-white/10"
@@ -1006,33 +1093,52 @@ export default function App() {
                                   {art ? (
                                     <img
                                       src={art}
-                                      alt={item.title}
+                                      alt={group.title}
                                       loading="lazy"
                                       className={`h-full w-full object-cover ${
-                                        item.online ? "" : "muxy-offline-poster"
+                                        group.online ? "" : "muxy-offline-poster"
                                       }`}
                                     />
                                   ) : (
                                     <div
                                       className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slateSurface via-slateCard to-obsidian ${
-                                        item.online ? "" : "muxy-offline-poster"
+                                        group.online ? "" : "muxy-offline-poster"
                                       }`}
                                     >
                                       <Film className="h-10 w-10 text-white/20" />
                                     </div>
                                   )}
 
-                                  {/* Subtle bottom hover gradient & play button */}
-                                  {item.online && (
+                                  {/* Episode count badge when grouped */}
+                                  {group.episodeCount > 1 && (
+                                    <span className="absolute left-2.5 top-2.5 rounded-full bg-obsidian/85 px-2.5 py-0.5 text-[10px] font-bold text-ice backdrop-blur-md">
+                                      {group.episodeCount} eps
+                                    </span>
+                                  )}
+
+                                  {/* Direct Play button overlay on hover */}
+                                  {group.online && (
                                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition duration-200 group-hover:bg-black/35 group-hover:opacity-100">
-                                      <span className="flex h-12 w-12 items-center justify-center rounded-full bg-accent text-accentInk shadow-xl transition duration-200 group-hover:scale-100 scale-90">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleWatch(group.nextEpisode, group.episodes);
+                                        }}
+                                        title={
+                                          group.episodeCount > 1
+                                            ? `Play Ep ${extractEpisodeNumber(group.nextEpisode) ?? 1}`
+                                            : "Play"
+                                        }
+                                        className="pointer-events-auto flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-accent text-accentInk shadow-xl transition duration-200 hover:scale-105 group-hover:scale-100"
+                                      >
                                         <Play className="ml-0.5 h-5 w-5 fill-current" />
-                                      </span>
+                                      </button>
                                     </div>
                                   )}
 
-                                  {/* Batch select checkbox */}
-                                  {!item.isLocal && item.online && (
+                                  {/* Batch select checkbox for single remote items */}
+                                  {group.episodeCount === 1 && !item.isLocal && item.online && (
                                     <button
                                       type="button"
                                       onClick={(e) => {
@@ -1553,6 +1659,7 @@ export default function App() {
                     enriching={enriching}
                     enrichReport={enrichReport}
                     busy={busy}
+                    onSettingsUpdated={() => void refreshAll()}
                   />
                 )}
               </>
