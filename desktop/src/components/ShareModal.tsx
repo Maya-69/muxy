@@ -20,6 +20,9 @@ import type {
 
 interface Props {
   entry: CatalogEntry;
+  lanIps: string[];
+  tailscaleIp: string | null;
+  listenPort: number;
   onClose: () => void;
   onCreated: (link: ShareLink) => void;
 }
@@ -30,7 +33,14 @@ const EXPIRY_OPTIONS = [
   { label: "7 days", hours: 24 * 7 },
 ];
 
-export function ShareModal({ entry, onClose, onCreated }: Props) {
+export function ShareModal({
+  entry,
+  lanIps,
+  tailscaleIp,
+  listenPort,
+  onClose,
+  onCreated,
+}: Props) {
   const [providers, setProviders] = useState<ShareProviderInfo[]>([]);
   const [provider, setProvider] = useState<ShareProvider>("tailscale_funnel");
   const [expiryHours, setExpiryHours] = useState(24);
@@ -185,6 +195,47 @@ export function ShareModal({ entry, onClose, onCreated }: Props) {
               exposed — your private library, paired devices, and API tokens stay
               unreachable.
             </p>
+
+            {created.provider === "local_lan" &&
+              (lanIps.length > 0 || tailscaleIp) && (
+                <div className="space-y-1.5 rounded-mx border border-white/10 bg-obsidian/50 p-3">
+                  <div className="text-[11px] font-semibold text-ice/85">
+                    Other local addresses (if your Wi-Fi uses a different adapter)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      ...lanIps.map((ip) => ({
+                        label: `LAN ${ip}`,
+                        url: `http://${ip}:${listenPort}/s/${created.token}`,
+                      })),
+                      ...(tailscaleIp
+                        ? [
+                            {
+                              label: `Tailnet ${tailscaleIp}`,
+                              url: `http://${tailscaleIp}:${listenPort}/s/${created.token}`,
+                            },
+                          ]
+                        : []),
+                    ]
+                      .filter((a) => a.url !== created.publicUrl)
+                      .map((a) => (
+                        <button
+                          key={a.url}
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(a.url);
+                            setCopied(true);
+                            window.setTimeout(() => setCopied(false), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-slateSurface px-2.5 py-1 font-mono text-[10px] text-ice/85 hover:border-accent/50 hover:text-accent"
+                        >
+                          <Copy className="h-2.5 w-2.5" />
+                          {a.label}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
 
             <div className="flex items-center justify-between pt-2">
               {!created.revoked ? (

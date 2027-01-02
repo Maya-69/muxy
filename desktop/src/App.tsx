@@ -1569,6 +1569,9 @@ export default function App() {
       {shareEntry && (
         <ShareModal
           entry={shareEntry}
+          lanIps={status?.lanIps ?? []}
+          tailscaleIp={status?.tailscaleIp ?? null}
+          listenPort={status?.listenPort ?? 47820}
           onClose={() => setShareEntry(null)}
           onCreated={(link) => {
             setNotice(`Created temporary share link for "${link.title}".`);

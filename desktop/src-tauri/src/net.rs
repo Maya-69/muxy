@@ -49,19 +49,94 @@ pub fn detect_tailscale_ip() -> Option<String> {
     result
 }
 
+/// Returns true for real RFC1918 private LAN IPv4 addresses (excludes loopback, link-local,
+/// Tailscale CGNAT 100.64.0.0/10, and benchmark/TUN fake-IP ranges like 198.18.0.0/15).
+pub fn is_real_lan_ipv4(ip: &str) -> bool {
+    let mut parts = ip.trim().split('.');
+    let (Some(a), Some(b), Some(c), Some(d), None) = (
+        parts.next().and_then(|x| x.parse::<u8>().ok()),
+        parts.next().and_then(|x| x.parse::<u8>().ok()),
+        parts.next().and_then(|x| x.parse::<u8>().ok()),
+        parts.next().and_then(|x| x.parse::<u8>().ok()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let _ = (c, d);
+    match (a, b) {
+        (192, 168) => true,
+        (10, _) => true,
+        (172, 16..=31) => true,
+        _ => false,
+    }
+}
+
+fn lan_ip_rank(ip: &str) -> u8 {
+    if ip.starts_with("192.168.") {
+        0
+    } else if ip.starts_with("10.") {
+        1
+    } else if ip.starts_with("172.") {
+        2
+    } else {
+        3
+    }
+}
+
+fn enumerate_interface_ipv4s() -> Vec<String> {
+    let mut found = Vec::new();
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("ipconfig");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(out) = cmd.output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("IPv4") {
+                    if let Some((_, rhs)) = line.split_once(':') {
+                        let ip = rhs.trim().trim_end_matches("(Preferred)").trim();
+                        if !ip.is_empty() && !found.iter().any(|x| x == ip) {
+                            found.push(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(out) = Command::new("hostname").arg("-I").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for tok in text.split_whitespace() {
+                if tok.contains('.') && !found.iter().any(|x| x == tok) {
+                    found.push(tok.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
 pub fn detect_lan_ips() -> Vec<String> {
-    let mut ips = Vec::new();
-    // Standard non-connecting UDP route probe discovers the primary outbound LAN IP
+    let mut ips: Vec<String> = enumerate_interface_ipv4s()
+        .into_iter()
+        .filter(|ip| is_real_lan_ipv4(ip))
+        .collect();
+
+    // Also include the default UDP route probe if it's a real RFC1918 LAN IP
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
         if socket.connect("1.1.1.1:80").is_ok() {
             if let Ok(addr) = socket.local_addr() {
                 let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") && !ip.starts_with("100.") {
+                if is_real_lan_ipv4(&ip) && !ips.contains(&ip) {
                     ips.push(ip);
                 }
             }
         }
     }
+
+    // Prefer typical home Wi-Fi/Ethernet subnets (192.168.x.x) first, then 10.x, then 172.16-31.x
+    ips.sort_by_key(|ip| lan_ip_rank(ip));
     ips
 }
 
@@ -293,5 +368,26 @@ pub async fn ping_all_peers(db: Arc<Database>, port: u16) {
             peer.catalog_cursor_ms,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_and_ranks_real_lan_ips() {
+        assert!(is_real_lan_ipv4("192.168.1.42"));
+        assert!(is_real_lan_ipv4("10.0.0.5"));
+        assert!(is_real_lan_ipv4("172.16.4.9"));
+        assert!(!is_real_lan_ipv4("172.32.0.1"));
+        assert!(!is_real_lan_ipv4("100.64.0.2"));
+        assert!(!is_real_lan_ipv4("198.18.0.1"));
+        assert!(!is_real_lan_ipv4("127.0.0.1"));
+        assert!(!is_real_lan_ipv4("169.254.1.2"));
+
+        let mut list = vec!["172.16.0.5", "10.0.0.2", "192.168.1.9"];
+        list.sort_by_key(|ip| lan_ip_rank(ip));
+        assert_eq!(list, vec!["192.168.1.9", "10.0.0.2", "172.16.0.5"]);
     }
 }

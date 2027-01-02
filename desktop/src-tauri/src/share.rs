@@ -1,5 +1,5 @@
 use crate::models::{ShareLink, ShareProvider, ShareProviderInfo};
-use crate::net::local_addresses;
+use crate::net::{detect_lan_ips, detect_tailscale_ip};
 use rand::RngCore;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -70,18 +70,19 @@ impl ShareManager {
             },
         });
 
-        // 3. Direct LAN / Tailnet fallback (instant, zero tunnel setup)
-        let lan_base = local_addresses(port)
+        // 3. Direct Local Wi-Fi / LAN fallback (instant, zero tunnel setup)
+        let lan_base = detect_lan_ips()
             .into_iter()
             .next()
-            .map(|hp| format!("http://{hp}"));
+            .or_else(detect_tailscale_ip)
+            .map(|ip| format!("http://{ip}:{port}"));
         providers.push(ShareProviderInfo {
             id: ShareProvider::LocalLan,
-            name: "LAN / Tailnet Direct".into(),
+            name: "Local Wi-Fi / LAN".into(),
             available: lan_base.is_some(),
             active: lan_base.is_some(),
             public_base_url: lan_base,
-            hint: Some("Works instantly for anyone on your Wi-Fi or Tailnet (no public internet exposure).".into()),
+            hint: Some("Works instantly for anyone on the same Wi-Fi/LAN without Tailscale.".into()),
         });
 
         providers
@@ -182,11 +183,12 @@ impl ShareManager {
                 }
                 Ok(base)
             }
-            ShareProvider::LocalLan => local_addresses(port)
+            ShareProvider::LocalLan => detect_lan_ips()
                 .into_iter()
                 .next()
-                .map(|hp| format!("http://{hp}"))
-                .ok_or_else(|| "Could not determine a LAN or Tailscale IP for this device.".into()),
+                .or_else(detect_tailscale_ip)
+                .map(|ip| format!("http://{ip}:{port}"))
+                .ok_or_else(|| "Could not determine a local Wi-Fi/LAN or Tailscale IP for this device.".into()),
         }
     }
 
