@@ -86,7 +86,7 @@ flowchart LR
 | :--- | :--- |
 | **Tailscale required off-LAN** | v1 delegates encrypted cross-network routing to Tailscale; a built-in P2P transport (`iroh`) is planned for Phase 6. |
 | **No bundled TMDB API key** | Muxy never ships a shared developer key. Anime posters work out of the box via AniList; movies/TV need your own free TMDB v3 key. |
-| **Unsigned `v0.1.0` pre-release** | Windows SmartScreen, Linux executable permissions, and Android unknown-sources prompts may appear until signing secrets are configured. |
+| **Unsigned `v0.1.1` pre-release** | Windows SmartScreen, Linux executable permissions, and Android unknown-sources prompts may appear until signing secrets are configured. |
 | **Local items only for share links** | Temporary `/s/*` links serve files hosted on the desktop sharing them; remote-peer proxying is on the backlog. |
 | **Cloudflare Quick Tunnels excluded** | Excluded due to streaming/video traffic terms. Muxy uses Tailscale Funnel (default), `zrok` (optional), or Local Wi-Fi / LAN. |
 | **No GPU transcoding yet** | Playback is original-quality Direct Play (plus automatic audio/container remux on `/s/*` share links when `ffmpeg` is installed). Hardware transcoding is planned for Phase 6. |
