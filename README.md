@@ -1,101 +1,162 @@
-# Muxy
+<div align="center">
 
-A fast, minimalist, cross-platform media hub for **Windows**, **Linux**, and **Android**. Stream movies, TV series, anime, and personal videos directly between your devices at original quality over LAN or **Tailscale**, browse a unified offline-aware library, and transfer files reliably in the background with **BLAKE3** resume verification.
+<img src="docs/banner.jpg" alt="Muxy — Windows · Linux · Android" width="100%" />
 
-> **Status**: Early development (`v0.1.0-alpha` / Phase 0 bootstrap).
+<br/>
 
----
+<p>
+  <strong>A fast, minimalist cross-platform media hub &amp; peer file-transfer app.</strong><br/>
+  Stream movies, series, anime, and personal videos at original quality between Windows, Linux, and Android — on local Wi-Fi or across networks via Tailscale.
+</p>
 
-## Key Features (Planned & In Progress)
+<p>
+  <img src="https://img.shields.io/badge/Windows_%7C_Linux_%7C_Android-0D1014?style=for-the-badge&logo=windows&logoColor=E6EDF3" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Tauri_v2-161B22?style=for-the-badge&logo=tauri&logoColor=E6EDF3" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/Rust-161B22?style=for-the-badge&logo=rust&logoColor=E6EDF3" alt="Rust" />
+  <img src="https://img.shields.io/badge/Kotlin_%2B_Compose-161B22?style=for-the-badge&logo=kotlin&logoColor=E6EDF3" alt="Kotlin and Compose" />
+  <img src="https://img.shields.io/badge/License-MIT-161B22?style=for-the-badge&logoColor=E6EDF3" alt="MIT License" />
+</p>
 
-- **Unified Multi-Device Library**: Combine Movies, Series, Anime, and custom personal folders across Windows, Linux, and Android with Last-Write-Wins (LWW) synced watch progress.
-- **Online / Offline Awareness**: Media on active devices plays instantly; items on offline devices appear blurred and grayscale with device status and disabled Watch button.
-- **Lossless Direct Play**: Byte-exact HTTP `206` Range streaming with embedded `libmpv` + Media3 ExoPlayer for MKV, HEVC 10-bit, AV1, and stylized anime `.ass` subtitles.
-- **Fast Resumable Transfers**: Adaptive chunked transfers verified with **BLAKE3** that run in the background (desktop system tray + Android Foreground Service) and survive disconnects, sleep, or restarts.
-- **Multiple Folders per Device**: Point to any number of folders tagged as `Movies`, `Series`, `Anime`, or `Personal / Custom`. Defaults downloads to `Downloads/muxy`.
-- **6-Digit PIN & QR Pairing**: One-time mutual pairing between trusted devices over Tailscale.
-- **Temporary Single-Item Share Links**: Scoped expiring links (watch-only by default, optional download, optional PIN) via **Tailscale Funnel** (default) or **`openziti/zrok`** (optional).
-- **Cross-Platform Installers**: Automated GitHub Actions releases for Windows (`.exe`, `.msi`), Linux (`.AppImage`, `.deb`), and Android (`.apk`).
+<p>
+  <a href="https://github.com/Maya-69/muxy/releases/tag/v0.1.0">
+    <img src="https://img.shields.io/badge/Download_v0.1.0-60A5FA?style=for-the-badge&logo=github&logoColor=0D1014" alt="Download v0.1.0" />
+  </a>
+  <a href="https://github.com/Maya-69/muxy/releases">
+    <img src="https://img.shields.io/badge/All_Releases-1F2731?style=for-the-badge&logo=rocket&logoColor=E6EDF3" alt="All Releases" />
+  </a>
+</p>
 
----
-
-## Required API Keys & Setup
-
-### TMDB API Key (Required for Movies & TV Posters)
-Muxy **does not ship** with an embedded TMDB API key. To fetch Movie and TV Series posters, backdrops, ratings, and episode metadata:
-
-1. Create a free account at [themoviedb.org](https://www.themoviedb.org/).
-2. Go to **Settings -> API** and request a Developer API key (v3 auth).
-3. Provide the key in either way:
-   - Enter it inside the app under **Settings -> Metadata -> TMDB API Key** (recommended for end users).
-   - Or copy `.env.example` to `.env.local` (gitignored) and set `TMDB_API_KEY=<your_key>` for local development.
-
-> **Anime metadata** uses the public **AniList GraphQL API** and requires **no API key**.
-> **Personal / Custom folders** skip online scraping and generate local thumbnails using `ffmpeg`.
-
-### Tailscale (Required for Remote / Off-LAN Access in v1)
-Install [Tailscale](https://tailscale.com/) on each device you want to connect outside your local Wi-Fi/LAN. Muxy wraps networking behind a `TransportProvider` interface so alternate P2P transports (such as `iroh`) can be added later.
+</div>
 
 ---
 
-## Repository Structure
+## How It Works
 
-```text
-muxy/
-├── .github/workflows/   # CI and tagged multi-platform release workflows
-├── docs/                # Placeholder for future GitHub Pages site
-├── protocol/            # OpenAPI v1 contract shared by Desktop and Android
-├── desktop/             # Tauri v2 (Rust + React 19 + TS + Tailwind)
-└── android/             # Kotlin + Jetpack Compose (Android Studio)
+1. **Pick your folders** — Point each device at one or more folders tagged `Movies`, `Series`, `Anime`, or `Personal`.
+2. **Pair once** — Link devices with a 6-digit PIN or portrait QR code over LAN or Tailscale.
+3. **Stream or transfer** — Watch directly from any online device at original quality, or pull files into `Downloads/muxy` with crash-safe resume.
+4. **Share selectively** — Generate a temporary single-item watch link (watch-only by default, optional download, expiry, and PIN lock).
+
+```mermaid
+flowchart LR
+    A["Paired Device<br/>(Windows / Linux / Android)"] -->|"LAN or Tailscale<br/>HTTP 206 Range (512 KiB)"| B["Muxy Player<br/>(mpv / libmpv)"]
+    A -->|"Resumable multi-connection"| C["Transfer Engine<br/>(aria2c / Foreground Service)"]
+    A -->|"Isolated /s/:token route"| D["Temporary Share Link<br/>(Tailscale Funnel / zrok / LAN)"]
+    B --> E["Synced LWW<br/>Watch Progress"]
 ```
 
 ---
 
-## Open-Source Building Blocks
+## Features
 
-Muxy wraps proven open-source software rather than reinventing core infrastructure:
-
-- [Tauri v2](https://github.com/tauri-apps/tauri) — lightweight Windows & Linux desktop shell
-- [libmpv](https://github.com/mpv-player/mpv) & [libmpv-android](https://github.com/jarnedemeulemeester/libmpv-android) — lossless playback & `.ass` subtitle rendering
-- [AndroidX Media3](https://github.com/androidx/media) — native Android ExoPlayer engine
-- [FFmpeg / ffprobe](https://ffmpeg.org/) — media probing & personal video thumbnails
-- [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) — fast chunk-level transfer verification
-- [Anitomy](https://github.com/erengy/anitomy) — anime filename parsing
-- [Tailscale](https://github.com/tailscale/tailscale) & [zrok](https://github.com/openziti/zrok) — encrypted mesh & optional temporary share links
+- **Unified Offline-Aware Library** — Combine Movies, Series, Anime, and personal folders across all paired devices with Last-Write-Wins (LWW) watch-progress sync. Offline devices stay visible as blurred grayscale cards with clear status.
+- **Lossless Direct Play** — Byte-exact HTTP `206` streaming into standalone `mpv` (bundled on Windows, bottombar OSC + JSON IPC) and `libmpv` on Android for MKV, HEVC 10-bit, multi-audio tracks, and stylized `.ass` subtitles. Includes an inline HTML5 Ambilight player on Desktop for browser-native files.
+- **Fast Resumable Transfers** — Bundled `aria2c` (`1.37.0`) sidecar on Desktop and an Android Foreground Service keep downloads running in the background (`Downloads/muxy`) with bidirectional Upload/Download visibility and automatic resume across disconnects.
+- **Automatic Artwork & Thumbnails** — Pure-Rust filename parser pairs with **AniList** GraphQL (no API key) and **TMDB** v3 (user-provided key), caches posters across paired peers, extracts non-black video frames with `ffmpeg`, and supports manual *Fix Match*.
+- **Quick PIN & QR Pairing** — Mutual one-time pairing via 6-digit PIN or portrait QR scanner, plus automatic LAN/Tailscale presence detection with flap protection.
+- **Temporary Single-Item Share Links** — Share a single local file via **Tailscale Funnel** (scoped strictly to `/s/*`), optional **`openziti/zrok`**, or **Local Wi-Fi / LAN** — with watch-only default, optional download toggle, expiry (`2h` / `24h` / `7d`), optional BLAKE3-hashed PIN, auto-remuxing for browser-incompatible audio/containers, and instant revoke.
+- **Six Built-In Themes** — Ships with **Obsidian Ice** as default alongside *Midnight Gold*, *Sunset Ambient*, *Cinema Ember*, *Nordic Teal*, and *Aurora Violet* on both Desktop and Android.
 
 ---
 
-## Development Prerequisites
+## Screenshots
 
-- **Desktop (Windows/Linux)**: Node.js 20+, Rust (`rustup`), plus platform build deps (Windows: Visual Studio C++ Build Tools & WebView2; Linux: WebKitGTK/GTK dev packages).
-- **Android**: Android Studio with Android SDK & JDK 17/21.
-- **Optional CLI tools**: `ffmpeg`, `ffprobe`, `tailscale`, `zrok`.
+No clean release screenshots are committed yet so this README never displays outdated debug captures or fake mockups.
+
+To add real screenshots to `docs/screenshots/`, capture clean demo-library views (no personal media, IPs, or hostnames):
+- `01-desktop-home.png` — Desktop Home shelf & stacked hero carousel (*Obsidian Ice*)
+- `02-desktop-shares.png` — Desktop Share Modal / Shares tab
+- `03-android-home.png` — Android horizontal poster shelves with *Continue Watching*
+- `04-android-detail.png` — Android full-bleed detail screen & playback controls
+
+---
+
+## Limits
+
+| Constraint | Why |
+| :--- | :--- |
+| **Tailscale required off-LAN** | v1 delegates encrypted cross-network routing to Tailscale; a built-in P2P transport (`iroh`) is planned for Phase 6. |
+| **No bundled TMDB API key** | Muxy never ships a shared developer key. Anime posters work out of the box via AniList; movies/TV need your own free TMDB v3 key. |
+| **Unsigned `v0.1.0` pre-release** | Windows SmartScreen, Linux executable permissions, and Android unknown-sources prompts may appear until signing secrets are configured. |
+| **Local items only for share links** | Temporary `/s/*` links serve files hosted on the desktop sharing them; remote-peer proxying is on the backlog. |
+| **Cloudflare Quick Tunnels excluded** | Excluded due to streaming/video traffic terms. Muxy uses Tailscale Funnel (default), `zrok` (optional), or Local Wi-Fi / LAN. |
+| **No GPU transcoding yet** | Playback is original-quality Direct Play (plus automatic audio/container remux on `/s/*` share links when `ffmpeg` is installed). Hardware transcoding is planned for Phase 6. |
+| **Linux uses system `mpv`** | Windows installers bundle `mpv.exe`; Linux `.AppImage`/`.deb` bundle `aria2c` and use system `mpv` (or inline HTML5 fallback) if installed. |
+
+---
+
+## Install
+
+Download prebuilt artifacts from the [**v0.1.0 release**](https://github.com/Maya-69/muxy/releases/tag/v0.1.0):
+
+| Platform | Artifact | Notes |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `*_x64-setup.exe` / `*_x64_en-US.msi` | Bundles `aria2c` and `mpv`. Windows 10/11 (WebView2). |
+| **Linux (amd64)** | `*.AppImage` / `*.deb` | Bundles `aria2c`. Run `chmod +x *.AppImage` before launching. Install `mpv` for full MKV/HEVC/ASS playback. |
+| **Android (8.0+ / API 26+)** | `app-arm64-v8a-*.apk` *(recommended)* | ~40 MB ABI split with bundled `libmpv`. `armeabi-v7a`, `x86_64`, and `universal` APKs are also attached. |
+
+### Required Setup
+
+- **TMDB API Key *(optional, for Movie & TV posters)*:**
+  1. Create a free account at [themoviedb.org](https://www.themoviedb.org/) and request a v3 API key under **Settings → API**.
+  2. Paste it in Muxy under **Settings → Metadata → TMDB API Key** (or set `TMDB_API_KEY` in a gitignored `.env.local` for local dev).
+  > Anime metadata uses the public **AniList GraphQL API** (no key required). Personal folders extract local thumbnails via `ffmpeg` / Android `MediaMetadataRetriever`.
+- **Tailscale *(optional, for off-LAN access & public share links)*:**
+  Install [Tailscale](https://tailscale.com/) on each device you want to reach outside your local Wi-Fi/LAN.
+
+---
+
+## Usage
+
+1. Launch Muxy on two or more devices and add at least one folder under **Folders** (or **Settings** on Android).
+2. Click **+ Add Device** on Desktop (shows QR + 6-digit PIN) and scan or enter the code from Android or another desktop.
+3. Click any online title to **Watch** (lossless Direct Play), **Download** (resumable transfer to `Downloads/muxy`), or **Share** (temporary `/s/*` link with optional expiry & PIN).
+4. Customize appearance, motion, ambient glow, and default theme under **Settings**.
+
+### Build From Source
 
 ```bash
-# Fetch built-in aria2c sidecar (Windows / Linux) — runs automatically in CI & releases
-./scripts/fetch-aria2c.ps1   # Windows PowerShell
-./scripts/fetch-aria2c.sh    # Linux
+# Desktop sidecars (run automatically in CI & releases)
+./scripts/fetch-aria2c.ps1 && ./scripts/fetch-mpv.ps1   # Windows PowerShell (or run separately in PS 5.1)
+./scripts/fetch-aria2c.sh                               # Linux
 
-# Desktop frontend dev
-cd desktop && npm install && npm run dev
+# Desktop (Tauri v2 — requires Node 22+, Rust, platform WebView deps)
+cd desktop && npm install && npm run tauri dev
 
-# Desktop Tauri build (requires Rust + C++ Build Tools)
-cd desktop && npm run tauri dev
-
-# Android debug build
+# Android (Kotlin + Jetpack Compose — requires Android SDK & JDK 21)
 cd android && ./gradlew assembleDebug
 ```
 
+> On **Windows PowerShell 5.1**, run `./scripts/fetch-aria2c.ps1; ./scripts/fetch-mpv.ps1` and use `npm.cmd`.
+
 ---
 
-## Third-Party Bundled Tools
+## Under the Hood
 
-Desktop releases bundle an unmodified [aria2](https://github.com/aria2/aria2) (`aria2c` 1.37.0, GPLv2+) sidecar binary for resumable multi-connection HTTP transfers.
+```text
+muxy/
+├── .github/workflows/   # CI checks and tagged multi-platform release pipeline
+├── android/             # Kotlin + Jetpack Compose (minSdk 26, libmpv 1.1.0, NanoHTTPD)
+├── desktop/             # Tauri v2 (Rust + Axum + SQLite WAL + React 19 + Tailwind)
+├── docs/                # Brand assets & future GitHub Pages docs
+├── protocol/            # Shared OpenAPI v1 contract
+└── scripts/             # Reproducible sidecar fetch scripts (aria2c, mpv)
+```
 
-## Versioning & Commits
+- **Open-source foundations:** [Tauri v2](https://github.com/tauri-apps/tauri), [Axum](https://github.com/tokio-rs/axum), [rusqlite](https://github.com/rusqlite/rusqlite), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [mpv](https://github.com/mpv-player/mpv) / [libmpv](https://github.com/jarnedemeulemeester/libmpv-android), [aria2](https://github.com/aria2/aria2) (`1.37.0`, GPLv2+ unmodified sidecar), [FFmpeg](https://ffmpeg.org/), [NanoHTTPD](https://github.com/NanoHttpd/nanohttpd), [ZXing](https://github.com/zxing/zxing), [Tailscale](https://github.com/tailscale/tailscale), and [zrok](https://github.com/openziti/zrok).
+- **Security model:** Private `/api/v1/*` routes require pairing tokens and stay off Tailscale Funnel; Funnel mounts strictly to `/s`. Share PINs use constant-time BLAKE3 verification with `HttpOnly` session cookies. LAN IP selection prefers real RFC1918 addresses over Tailscale (`100.64–127.*`) and virtual TUN ranges (`198.18–19.*`).
+- **Versioning & commits:** Uses [Conventional Commits](https://www.conventionalcommits.org/) and [SemVer](https://semver.org/). Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build Windows, Linux, and Android artifacts and attach them to a single GitHub Release.
 
-This repository uses [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `chore:`, `ci:`) and [Semantic Versioning](https://semver.org/). Pushing a tag matching `v*` triggers `.github/workflows/release.yml` to build and attach Windows, Linux, and Android installers.
+See [CHANGELOG.md](CHANGELOG.md) for release notes and [TODO.md](TODO.md) for the roadmap.
 
-## License
+---
 
-[MIT](LICENSE)
+<p align="center">
+  <b>Muxy</b><br/>
+  <sub>Built by</sub><br/>
+  <b><a href="https://github.com/Maya-69">Mayuresh Sawant</a></b> · <a href="mailto:sawantmayuresh2006@gmail.com">sawantmayuresh2006@gmail.com</a>
+</p>
+
+<p align="center">
+  <sub>Licensed under the <a href="LICENSE">MIT License</a>. Bundled <code>aria2c</code> and <code>mpv</code> binaries remain under their respective upstream open-source licenses.</sub>
+</p>
